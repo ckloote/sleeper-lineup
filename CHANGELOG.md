@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 — 2026-12-03
+
+- **`lockin serve --quiet` keeps its error log.** The flag was meant to drop the
+  per-request access line, but it also silenced every error. Under the systemd
+  unit, which runs with `--quiet`, a refused lock answer
+  (`ledger refused (400): ...`) or a page that failed to render left no trace on
+  the Pi. Now only the access line is dropped. Errors and refusals reach the
+  journal (`journalctl -u lockin-serve`).
+- No data change. `lockin-serve` needs a restart to pick it up.
+
 ## 0.3.0 — 2026-11-25
 
 - **Banked state comes from a lock ledger you fill in on the advice page.**
