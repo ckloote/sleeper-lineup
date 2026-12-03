@@ -5,7 +5,7 @@ to bank a completed game's score and gives score thresholds for future nights.
 You choose your starters and make every lock yourself in Sleeper, then record it
 on the advice page. This tool does not change your team or provide start/sit advice.
 
-**Release: 0.3.0.** Ready for supervised live use; 1.0 is reserved for proven live
+**Release: 0.3.1.** Ready for supervised live use; 1.0 is reserved for proven live
 operation. See [release notes](CHANGELOG.md) and the [version policy](docs/releases.md).
 
 ## Start here
