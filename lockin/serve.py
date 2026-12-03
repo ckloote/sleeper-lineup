@@ -275,9 +275,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
-    def log_message(self, fmt: str, *args) -> None:
+    def log_request(self, code="-", size="-") -> None:
+        # Quiet drops the per-request access line only. `log_error` reaches
+        # `log_message` without passing through here, so a refused answer or a
+        # page that failed to render is still logged.
         if not self.quiet:
-            super().log_message(fmt, *args)
+            super().log_request(code, size)
 
 
 def build_server(

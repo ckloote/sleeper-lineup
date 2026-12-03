@@ -187,6 +187,17 @@ def test_anything_but_an_open_call_is_refused(served, morning, over):
     assert rows(db) == []
 
 
+def test_quiet_still_logs_a_refusal_but_not_requests(served, morning, capfd):
+    """`--quiet` is for the access log. A refusal is the line you need when a
+    tap did nothing, so it must survive the flag."""
+    base, db, run_id = served
+    page(base)
+    assert post(base, answer_for(morning, run_id, decision="MAYBE"))[0] == 400
+    err = capfd.readouterr().err
+    assert "ledger refused (400): decision must be LOCK, PASS or UNDO" in err
+    assert '"GET / HTTP' not in err and '"POST /ledger HTTP' not in err
+
+
 def test_a_standing_rule_is_not_a_call(served, morning):
     base, db, run_id = served
     rule = morning[0].rules[0]

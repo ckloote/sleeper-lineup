@@ -1155,7 +1155,11 @@ def shadow() -> None:
     help="Database for /dashboard. Default: the same one. In-season, point this at "
     "last season, whose scorecards are the only ones that exist.",
 )
-@click.option("--quiet", is_flag=True, help="Do not log requests.")
+@click.option(
+    "--quiet",
+    is_flag=True,
+    help="Do not log each request. Errors and refused answers are still logged.",
+)
 def serve(host: str, port: int, roster: int | None, dashboard_db: Path | None, quiet: bool) -> None:
     """Serve the advice and dashboard pages over HTTP.
 
