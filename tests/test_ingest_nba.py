@@ -241,3 +241,11 @@ def test_season_label_maps_sleeper_season_to_nba_season():
     assert _season_label("2025") == "2025-26"
     assert _season_label("2026") == "2026-27"
     assert _season_label("1999") == "1999-00"
+
+
+def test_reschedule_invalidates_the_previous_tip(feed, conn):
+    feed(schedule(game("0022600001", "2026-12-01", "OKC", "HOU")))
+    nba_ingest.ingest_schedule(conn, "2026")
+    feed(schedule(game("0022600001", "2027-03-14", "OKC", "HOU", tip=None)))
+    nba_ingest.ingest_schedule(conn, "2026")
+    assert rows(conn)["0022600001"][3] is None

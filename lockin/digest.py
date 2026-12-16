@@ -11,30 +11,9 @@ never had to, because it only ever asked about the end of a completed day. The
 distinction is carried in ``lockin.rollout`` as ``known_through`` / ``act_from``
 and threaded through every simulation here.
 
-**As-of, not live.** There is no live league to run against: the 2026-27 league
-does not exist yet (§7.3, re-checked 2026-08-15 — the endpoint still returns
-``[]``), and the 2025-26 league is ``status: complete``. So the digest takes a
-date and reconstructs the morning of that date from the recorded season, which is
-exactly what §7.3 said the live paths would have to be smoke-tested against. The
-same code path serves both; ``--date`` defaults to today, and in October it will
-simply start landing on days with unplayed games.
-
-**Point-in-time by construction, not by care.** :func:`lineup_as_of` reads each
-game on or before the cutoff from the box scores and every game after it from
-the NBA schedule (`lockin.slate`), which carries no scores at all — so a leak is
-not a discipline the callers have to maintain, the future is not in the data
-structure. ``tests/test_digest.py`` corrupts the post-cutoff scores and asserts
-the digest is byte-identical, which is the check that would actually catch a
-regression.
-
-**What is deliberately not here: a recommended lineup.** §11's second item asks
-for tonight's slot assignment including bench promotions, and §16 measured what
-that advice would be worth. Following the model's lineup would have made nine of
-the ten teams worse, by 20.4 points a week, because ``player_status`` is empty
-and the projection layer cannot see the injury report the manager reads. Shipping
-it would mean shipping advice known to be worse than doing nothing. What ships
-instead is :func:`durability_warnings` — the same underlying quantity, framed as
-a risk to check rather than an instruction to follow.
+Live runs freeze their inputs for exact replay. Date reconstruction uses
+revised schedules, team metadata and rosters. Experimental daily rotations
+and joint plans are recorded separately in lockin.strategy.
 """
 
 from __future__ import annotations
@@ -89,6 +68,7 @@ from lockin.state import (
     infer_state,
     slate_final_at,
 )
+from lockin.store import frozen as archive
 from lockin.store import runs
 from lockin.verify import scoring_settings
 
@@ -119,14 +99,8 @@ class LockCall:
     p_win_lock: float
     p_win_pass: float
     break_even: float
-    """The lowest score worth banking in this state; LOCK exactly when the score
-    reaches it. +inf when no score is: passing already wins every simulation.
-
-    §11 asks for "the implied break-even printed alongside", and it is what makes
-    a call auditable: a lock at 42 against a break-even of 41.5 is a different
-    recommendation from the same lock against a break-even of 20, even though
-    both print as LOCK.
-    """
+    """The lowest actionable grid score. Infinity suppresses the target
+    when wins are unresolved. See close, paired_se and points_delta."""
     expires_utc: str | None = None
     """His next tipoff: when this window closes and the call stops meaning
     anything (review finding 7). None when the schedule has no time for it."""
@@ -153,6 +127,22 @@ class LockCall:
     the slots can keep him and bench someone else."""
     moves: tuple[tuple[str, str], ...] = ()
     """``(player, slot)`` for every slot change the pass lineup needs."""
+
+    close: bool = False
+    paired_se: float = 0.0
+    points_delta: float = 0.0
+
+    @property
+    def explanation(self) -> str:
+        if self.close:
+            return (
+                f"Close · win edge unresolved · lock {self.points_delta:+.1f} expected points"
+                if self.points_delta
+                else "Close · wins and expected points tied · keep flexibility"
+            )
+        if np.isfinite(self.break_even):
+            return f"break-even: score {self.break_even:g} or more"
+        return "ride"
 
     @property
     def edge(self) -> float:
@@ -206,6 +196,9 @@ class Digest:
     rules: list[StandingRule] = field(default_factory=list)
     warnings: list[Warning] = field(default_factory=list)
     p_win: float | None = None
+    p_win_pass_all: float | None = None
+    run_id: str | None = None
+    frozen: archive.Snapshot | None = field(default=None, repr=False, compare=False)
     margin: dict[str, float] = field(default_factory=dict)
     my_total: float | None = None
     opponent_total: float | None = None
@@ -403,6 +396,11 @@ def load_context(
         if (panel_weeks == week).any()
     }
 
+    if opening := calendar.opening_night(conn, season):
+        for week in sorted({w for w, _ in lineups} - dnp_scale.keys()):
+            monday, _ = calendar.week_bounds(week, opening)
+            dnp_scale[week] = starter_dnp_scale(panel, source, started, week, monday.toordinal())
+
     return DigestContext(
         conn=conn,
         season=season,
@@ -449,6 +447,7 @@ def clearing_chance(
     if not remaining or all(g.day != night for g in remaining):
         return float("nan")
     try:
+        played = np.ones((2000, len(remaining)), dtype=bool)
         paths = ctx.source.project_path(
             sleeper_id,
             known_through + 1,
@@ -456,12 +455,13 @@ def clearing_chance(
             [week] * len(remaining),
             rng=rng,
             n_paths=2000,
+            played_out=played,
             dnp_scale=ctx.dnp_scale.get(week, 1.0),
         )
     except InsufficientHistory:
         return float("nan")
     column = next(i for i, g in enumerate(remaining) if g.day == night)
-    return float((paths[:, column] >= threshold).mean())
+    return float((played[: len(paths), column] & (paths[:, column] >= threshold)).mean())
 
 
 def durability_warnings(
@@ -471,6 +471,7 @@ def durability_warnings(
     week: int,
     known_through: int,
     names: dict[str, str],
+    cache: SimulationCache | None = None,
 ) -> list[Warning]:
     """§11's fifth item: unlocked starters facing a final game with DNP risk.
 
@@ -493,13 +494,23 @@ def durability_warnings(
         ahead = [g for g in games if g.day > known_through]
         if len(ahead) != 1:
             continue  # not his last, or nothing left at all
-        try:
-            dist = ctx.source.project(
-                sleeper_id, known_through + 1, fantasy_week=week, rng=rng, n_draws=2000
-            )
-        except InsufficientHistory:
-            continue
-        p_dnp = float(np.clip(dist.p_dnp * scale, 0.0, 1.0))
+        p_dnp = cache.final_absence.get((sleeper_id, known_through)) if cache else None
+        if p_dnp is None:
+            played = np.empty((2000, 1), dtype=bool)
+            try:
+                ctx.source.project_path(
+                    sleeper_id,
+                    known_through + 1,
+                    [ahead[0].day],
+                    [week],
+                    rng=rng,
+                    n_paths=2000,
+                    dnp_scale=scale,
+                    played_out=played,
+                )
+            except InsufficientHistory:
+                continue
+            p_dnp = float((~played).mean())
         if p_dnp >= WARN_DNP_ABOVE:
             out.append(
                 Warning(
@@ -818,25 +829,90 @@ def morning(
     same context and seed, and attaches it as ``shadow``. It is skipped when
     ``bench_aware`` is already on or the digest made no calls and no rules.
     """
+    if live and now is None:
+        now = datetime.now(UTC)
+
+    def decline(reason):
+        report = abstain(conn, season, roster_id, as_of, reason)
+        report.retrospective = not live
+        report.frozen = archive.capture(
+            conn,
+            season,
+            params or ProjectionParams(),
+            early=True,
+            roster_id=roster_id,
+            as_of=as_of,
+            n_sims=n_sims,
+            locked=locked,
+            live=live,
+            now=now,
+            bench_aware=bench_aware,
+            ledger=ledger,
+        )
+        return report
+
     if live and (problem := calendar.disagreement(conn, season, as_of)):
-        return abstain(conn, season, roster_id, as_of, problem)
+        return decline(problem)
     try:
         ctx = load_context(conn, season, params=params)
     except NoGamesYet as exc:
-        return abstain(conn, season, roster_id, as_of, f"insufficient history: {exc}")
-    if live and now is None:
-        # Read once, here, so the digest and its shadow are taken at the same
-        # instant. Each `build` reading the clock itself could put a tipoff
-        # between them and record the gap as a policy difference.
-        now = datetime.now(UTC)
+        return decline(f"insufficient history: {exc}")
     args = dict(n_sims=n_sims, n_paths=n_sims, locked=locked, live=live, now=now, ledger=ledger)
-    digest = build(ctx, roster_id, as_of, bench_aware=bench_aware, **args)
+    digest = build(ctx, roster_id, as_of, bench_aware=bench_aware, freeze=True, **args)
+    if digest.note:
+        digest.retrospective = not live
+    if digest.frozen is None and digest.note:
+        digest.frozen = archive.capture(
+            conn,
+            season,
+            ctx.source.params,
+            roster_id=roster_id,
+            as_of=as_of,
+            bench_aware=bench_aware,
+            **args,
+        )
     if shadow and not bench_aware and (digest.calls or digest.rules):
         try:
-            digest.shadow = build(ctx, roster_id, as_of, bench_aware=True, **args)
+            digest.shadow = build(ctx, roster_id, as_of, bench_aware=True, freeze=False, **args)
         except Exception as exc:  # noqa: BLE001 - the shadow must never cost the digest
             digest.shadow_error = f"{type(exc).__name__}: {exc}"
     return digest
+
+
+def lock_eligible(conn, week, roster_id, pid, game, before):
+    """Require a complete post-game reading matching this start.
+
+    If there was a pre-tip poll, a benching or acquisition across the
+    interval makes credit ambiguous even if the new lineup names him.
+    """
+    row = conn.execute(
+        """SELECT n.tipoff_utc FROM box_scores b JOIN game_links g
+        USING(sleeper_game_id) JOIN nba_schedule n USING(nba_game_id)
+        WHERE b.sleeper_id=? AND b.game_date=? AND b.fantasy_week=?""",
+        (pid, date_of(game.day), week),
+    ).fetchone()
+    tip = clock.aware_utc(row[0]) if row else None
+    if tip is None or tip >= clock.utc(before):
+        return False
+    polls = conn.execute(
+        """SELECT t.observed_at,t.poll_complete,m.is_starter,m.counted_points
+        FROM weekly_matchup_teams t LEFT JOIN weekly_matchups m
+        ON t.week=m.week AND t.roster_id=m.roster_id AND t.observed_at=m.observed_at
+        AND m.sleeper_id=? WHERE t.week=? AND t.roster_id=? AND t.observed_at<?
+        ORDER BY t.observed_at DESC""",
+        (pid, week, roster_id, before),
+    ).fetchall()
+    if not polls or polls[0][0] < slate_final_at(game.day):
+        return False
+    latest = polls[0]
+    if latest[3] is None or abs(latest[3] - game.score) > 0.005:
+        return False
+    for stamp, whole, started, _ in polls:
+        if not whole or not started:
+            return False
+        if clock.utc(stamp) <= tip:
+            return True
+    return game.score != 0
 
 
 def build(
@@ -847,6 +923,7 @@ def build(
     n_sims: int = DEFAULT_PATHS,
     n_paths: int = DEFAULT_PATHS,
     seed: int = 20260815,
+    freeze: bool | None = None,
     forward_nights: int = FORWARD_NIGHTS,
     locked: dict[str, float] | None = None,
     live: bool = False,
@@ -883,6 +960,7 @@ def build(
     overrides it. An earlier LOCK call with no answer is taken as not locked and
     is marked, as the poll path marks every repeat.
     """
+    supplied = locked
     conn = ctx.conn
     if live and now is None:
         # One clock for every deadline in the run. Left None, the calls would
@@ -1178,6 +1256,17 @@ def build(
             and deadline <= (now or datetime.now(UTC))
         ):
             continue  # he has tipped again: the window is shut
+        if live and not lock_eligible(conn, week, roster_id, sleeper_id, game, before):
+            digest.warnings.append(
+                Warning(
+                    sleeper_id,
+                    names.get(sleeper_id, sleeper_id),
+                    "unknown lock eligibility",
+                    "Start unverified. Check Sleeper before locking.",
+                    "unverified · skip",
+                )
+            )
+            continue
         via: list[str] = []
         plans: list[Branches] = []
         call, break_even = decision_for(
@@ -1205,7 +1294,10 @@ def build(
                 lock=call.lock,
                 p_win_lock=call.p_win_lock,
                 p_win_pass=call.p_win_pass,
-                break_even=break_even,
+                break_even=float("inf") if call.close else break_even,
+                close=call.close,
+                paired_se=call.paired_se,
+                points_delta=call.points_delta,
                 expires_utc=expires,
                 said_lock_on=said_lock.get((sleeper_id, game.day)),
                 via=tuple(via),
@@ -1260,25 +1352,33 @@ def build(
     opponent = opponent_totals(
         theirs, opponent_thresholds, week, known_through, cache, rng, known=opponent_known
     )
-    banked_total = sum(locked.values())
-    unlocked = [pid for pid in mine if pid not in locked]
-    plan = None
-    if unlocked:
-        rows = {
-            pid: cache.contribution(pid, mine[pid], week, rng, known_through=known_through)
-            for pid in unlocked
-        }
-        if bench is not None:
-            extra = bench_rows(
-                cache, bench, mine, week, rng, known_through=known_through, start=known_through + 1
-            )
-            plan = with_bench(bench, rows, extra, list(locked), None, n_sims)
-        if plan is not None:
-            my_total = banked_total + plan.passing
-        else:
-            my_total = banked_total + np.vstack([rows[pid] for pid in unlocked]).sum(axis=0)
-    else:
-        my_total = np.full(n_sims, banked_total)
+    rows = {
+        pid: cache.contribution(pid, games, week, rng, known_through=known_through)
+        for pid, games in mine.items()
+        if pid not in locked
+    }
+    extra = (
+        bench_rows(
+            cache, bench, mine, week, rng, known_through=known_through, start=known_through + 1
+        )
+        if bench is not None
+        else {}
+    )
+
+    def forecast(bank: dict[str, float]) -> tuple[np.ndarray, Branches | None]:
+        remaining = {pid: value for pid, value in rows.items() if pid not in bank}
+        plan = (
+            with_bench(bench, remaining, extra, list(bank), None, n_sims)
+            if remaining and bench is not None
+            else None
+        )
+        total = np.full(n_sims, sum(bank.values()), dtype=float)
+        return (total + plan.passing if plan else sum(remaining.values(), total)), plan
+
+    pass_total, _ = forecast(locked)
+    digest.p_win_pass_all = win_probability(pass_total, opponent)
+    recommended = locked | {c.sleeper_id: c.score for c in digest.calls if c.lock}
+    my_total, plan = forecast(recommended)
     if plan is not None and bench is not None:
         # The totals above field the best lineup the bench allows. When that is
         # not the one on file, say so: the numbers assume a change only the
@@ -1303,7 +1403,45 @@ def build(
     digest.margin = {f"q{int(q * 100):02d}": float(np.quantile(margin, q)) for q in (0.1, 0.5, 0.9)}
 
     # -- 4. warnings --------------------------------------------------------
-    digest.warnings += durability_warnings(ctx, mine, locked, week, known_through, names)
+    if live:
+        from lockin.ingest.sleeper import designations_as_of
+
+        tags = designations_as_of(conn, before) or {}
+        for pid in starters:
+            if (
+                pid in tags
+                and pid not in recommended
+                and any(g.day == day for g in mine.get(pid, []))
+            ):
+                digest.warnings.append(
+                    Warning(
+                        pid,
+                        names.get(pid, pid),
+                        "injury designation",
+                        f"{tags[pid]} for today's game. Check availability before tip.",
+                        f"{tags[pid]} · check",
+                    )
+                )
+    digest.warnings += durability_warnings(
+        ctx, mine, recommended, week, known_through, names, cache
+    )
+    if freeze is True or (freeze is None and live):
+        digest.frozen = archive.capture(
+            conn,
+            ctx.season,
+            ctx.source.params,
+            roster_id=roster_id,
+            as_of=as_of,
+            n_sims=n_sims,
+            n_paths=n_paths,
+            seed=seed,
+            forward_nights=forward_nights,
+            locked=supplied,
+            live=live,
+            now=now,
+            bench_aware=bench_aware,
+            ledger=ledger,
+        )
     return digest
 
 
@@ -1347,23 +1485,29 @@ def render(digest: Digest, *, compact: bool = False) -> str:
     """The digest as text, in the order §11 asks for it.
 
     Ordering is the whole design. What must happen *before tonight's tip* comes
-    first, because it is the only part with a deadline; the standing rules that
-    make a missed check-in survivable come next; the state of the matchup, which
-    is context rather than an instruction, comes last. A digest that opened with
-    the win probability would bury the one thing that expires.
+    with the plan's win estimate and pass-all comparison. Group calls by deadline
+    and keep the fallback standing rules available for a missed check-in.
     """
     day_name = datetime.fromordinal(digest.as_of_day).strftime("%a %-d %b")
     out = [f"LOCK-IN  {day_name}  wk {digest.week}"]
     if digest.retrospective:
         out.append("HISTORICAL REPLAY — not live advice")
+        if digest.frozen is not None or digest.run_id is None:
+            out.append("Date reconstruction uses revised inputs.")
     if digest.note:
         out.extend(textwrap.wrap(digest.note, WIDTH))
         return "\n".join(out)
 
     banked = sum(digest.banked.values())
     out.append(
-        f"roster {digest.roster_id} v {digest.opponent_roster_id}   P(win) {digest.p_win:.0%}"
+        f"roster {digest.roster_id} v {digest.opponent_roster_id}   P(win) {digest.p_win:.1%}"
     )
+
+    if digest.p_win_pass_all is not None:
+        out.append(f"Recommended plan · pass all {digest.p_win_pass_all:.1%}")
+    if digest.p_win == 0:
+        out.append("No simulated wins or ties.")
+        out.append("Elimination is unproven.")
 
     # Grouped by the day each window closes — his next tip — under that day's
     # earliest tip. A phone line has no room for a time per player, and a
@@ -1386,7 +1530,15 @@ def render(digest: Digest, *, compact: bool = False) -> str:
                 "ride" if not np.isfinite(call.break_even) else f"score {call.break_even:g} or more"
             )
             out.append(f"  {verb}  {_short(call.name, 18):<18}{call.score:>6.1f}")
-            out.append(f"        {need}")
+            if call.close:
+                out.append("        Close · win edge unresolved")
+                out.append(
+                    f"        Lock {call.points_delta:+.1f} expected pts"
+                    if call.points_delta
+                    else "        Points tied · stay flexible"
+                )
+            else:
+                out.append(f"        {need}")
             if call.via:
                 # The two modeled lineups, as they are: the pass lineup to field,
                 # and who of it the lock lineup leaves out. Never "locking rules
@@ -1420,7 +1572,11 @@ def render(digest: Digest, *, compact: bool = False) -> str:
     if digest.warnings:
         out.append("\nWATCH")
         for warn in digest.warnings:
-            out.append(f"  {_short(warn.name, 20)} — {warn.short}")
+            out.extend(
+                textwrap.wrap(
+                    f"  {_short(warn.name, 20)} — {warn.short}", WIDTH, subsequent_indent="    "
+                )
+            )
 
     if not compact:
         out.append(
@@ -1490,7 +1646,7 @@ def persist(
     synthetic morning, so `lockin shadow` can tell a run made that morning from
     a replay made afterwards.
     """
-    run_id = uuid.uuid4().hex
+    digest.run_id = run_id = uuid.uuid4().hex
     generated_at = (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="microseconds")
     conn.execute(
         """
@@ -1501,9 +1657,9 @@ def persist(
              run_id, state_source, opponent_state, poll_observed_at, ingest_run_id,
              n_sims, seed, model, abstained, schedule_at, status_at,
              stats_fetch_started_at, stats_fetch_finished_at, verified_no_matchup, retrospective,
-             ledger_read_at)
+             ledger_read_at, p_win_pass_all)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             generated_at,
@@ -1538,6 +1694,7 @@ def persist(
             digest.verified_no_matchup,
             int(digest.retrospective),
             digest.ledger_read_at,
+            digest.p_win_pass_all,
         ),
     )
 
@@ -1557,16 +1714,17 @@ def persist(
             call.p_win_pass,
             call.p_win_lock - call.p_win_pass,
             f"{call.name} scored {call.score:.1f} on {date_of(call.day)};"
-            + (
-                f" break-even: score {call.break_even:g} or more"
-                if np.isfinite(call.break_even)
-                else " no score is worth banking"
-            )
+            + " "
+            + call.explanation
             + swap_text(digest, call),
             run_id,
             call.expires_utc,
             None,
             None,
+            int(call.close),
+            call.paired_se,
+            call.points_delta,
+            call.score,
         )
         for call in digest.calls
     ] + [
@@ -1587,6 +1745,10 @@ def persist(
             None,
             finite(rule.p_clear),
             rule.games_after,
+            None,
+            None,
+            None,
+            None,
         )
         for rule in digest.rules
     ]
@@ -1595,8 +1757,8 @@ def persist(
         INSERT INTO recommendations
             (generated_at, week, roster_id, sleeper_id, action, for_day, threshold,
              ev_lock, ev_pass, win_prob_delta, rationale, run_id, expires_utc,
-             p_clear, games_after)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             p_clear, games_after, close_call, paired_se, points_delta, score)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
@@ -1615,6 +1777,8 @@ def persist(
         " VALUES (?, ?, ?, ?, ?)",
         [(run_id, w.sleeper_id, w.kind, w.detail, w.short) for w in warnings.values()],
     )
+    if digest.frozen:
+        digest.frozen.save(conn, digest)
     persist_shadow(conn, run_id, digest)
     return len(rows)
 
@@ -1741,3 +1905,44 @@ def render_shadow(digest: Digest) -> str | None:
     odds = "" if shadow.p_win is None else f"P(win) {shadow.p_win:.0%}, "
     head = f"bench shadow: {odds}regulars on the bench: {pool}"
     return "\n".join([head, *(lines or ["  every call agrees"])])
+
+
+def material_change(conn, report, now):
+    """New actionable calls or new availability risks since today's last run."""
+    previous = conn.execute(
+        """SELECT run_id FROM digest_runs WHERE as_of=? AND roster_id=?
+        AND NOT coalesce(retrospective,0) AND p_win IS NOT NULL ORDER BY generated_at DESC
+        LIMIT 1""",
+        (report.as_of, report.roster_id),
+    ).fetchone()
+    if previous is None or report.note:
+        return False
+    prior = {
+        (p, d): a
+        for p, d, a in conn.execute(
+            "SELECT sleeper_id,for_day,action FROM recommendations WHERE run_id=?", (previous[0],)
+        )
+    }
+    for c in report.calls:
+        tip = clock.aware_utc(c.expires_utc)
+        old = prior.get((c.sleeper_id, c.day))
+        if tip and tip > now and ((old == "LOCK") != c.lock):
+            return True
+    risks = {
+        (p, k): s
+        for p, k, s in conn.execute(
+            "SELECT sleeper_id,kind,short FROM digest_warnings WHERE run_id=?", (previous[0],)
+        )
+    }
+    return any(
+        w.kind in ("final-game DNP risk", "injury designation")
+        and (
+            (w.sleeper_id, w.kind) not in risks
+            or (
+                w.kind == "injury designation"
+                and w.short != risks[w.sleeper_id, w.kind]
+                and w.short.lower().startswith(("out", "doubtful", "ir", "suspended"))
+            )
+        )
+        for w in report.warnings
+    )

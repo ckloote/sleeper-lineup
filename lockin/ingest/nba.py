@@ -189,10 +189,9 @@ def ingest_schedule(
                 " ON CONFLICT(nba_game_id) DO UPDATE SET"
                 "   season=excluded.season, game_date=excluded.game_date,"
                 "   home_team=excluded.home_team, away_team=excluded.away_team,"
-                # Never let a re-fetch blank out a tipoff we already know. A
-                # rescheduled game briefly carries no time, and the digest needs
-                # one to say when tonight's lock window closes.
-                "   tipoff_utc=COALESCE(excluded.tipoff_utc, nba_schedule.tipoff_utc),"
+                "   tipoff_utc=CASE WHEN excluded.game_date != nba_schedule.game_date"
+                "     THEN excluded.tipoff_utc ELSE"
+                "     COALESCE(excluded.tipoff_utc, nba_schedule.tipoff_utc) END,"
                 "   status=COALESCE(excluded.status, nba_schedule.status)",
                 (
                     gid,
@@ -280,7 +279,8 @@ def ingest_scoreboard(
                 " (nba_game_id, season, game_date, tipoff_utc, home_team, away_team)"
                 " VALUES (?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(nba_game_id) DO UPDATE SET tipoff_utc = excluded.tipoff_utc"
-                " WHERE nba_schedule.tipoff_utc IS NULL",
+                " WHERE nba_schedule.tipoff_utc IS NULL"
+                " AND nba_schedule.game_date=excluded.game_date",
                 (gid, season, date, tip, home, away),
             )
             if cur.rowcount:
@@ -288,7 +288,8 @@ def ingest_scoreboard(
             status = g.get("gameStatus")
             if isinstance(status, int):
                 conn.execute(
-                    "UPDATE nba_schedule SET status = ? WHERE nba_game_id = ?", (status, gid)
+                    "UPDATE nba_schedule SET status = ? WHERE nba_game_id = ? AND game_date=?",
+                    (status, gid, date),
                 )
         time.sleep(PAUSE_SECONDS)
 

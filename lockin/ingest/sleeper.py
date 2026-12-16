@@ -216,9 +216,18 @@ def ingest_rosters(conn: sqlite3.Connection, client: SleeperClient, league_id: s
         for sleeper_id in roster.get("players") or []:
             conn.execute(
                 "INSERT OR REPLACE INTO rosters"
-                " (league_id, roster_id, owner_id, sleeper_id, observed_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (league_id, roster["roster_id"], roster.get("owner_id"), sleeper_id, observed),
+                " (league_id, roster_id, owner_id, sleeper_id, observed_at, reserve)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    league_id,
+                    roster["roster_id"],
+                    roster.get("owner_id"),
+                    sleeper_id,
+                    observed,
+                    int(sleeper_id in (roster.get("reserve") or []))
+                    if "reserve" in roster
+                    else None,
+                ),
             )
             n += 1
     log_ingest(conn, "sleeper", f"rosters:{league_id}", n, started)

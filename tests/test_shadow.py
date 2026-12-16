@@ -9,7 +9,6 @@ day-one.md step 7 used to ask for by hand.
 
 from __future__ import annotations
 
-import shutil
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -72,7 +71,8 @@ def db(played, tmp_path):
     """A copy the test may change."""
     season, cfg, taken, ignored = played
     copy = config_for(tmp_path, season)
-    shutil.copy(cfg.db_path, copy.db_path)
+    with connect(cfg) as source, connect(copy) as target:
+        source.backup(target)
     return season, copy, taken, ignored
 
 

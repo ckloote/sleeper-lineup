@@ -1,26 +1,25 @@
-"""Test-suite configuration.
-
-Several suites read the ingested season, resolving its path through
-`Config.from_env()` at import time and skipping when it is absent. That happens
-outside the CLI, so without this they would not see the `.env` the deployment
-runbook writes — and on a host where the season lives in `data/lockin-2025.db`
-they would all read the default path instead.
-
-Loading it here keeps `uv run --frozen pytest` and `uv run --frozen lockin
-verify` agreeing about which file is the season. An exported variable still
-outranks the file; see `lockin.config.load_env_file`.
-"""
+"""Pin the recorded-season suites independently of the deployment's .env."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from lockin.config import Config, load_env_file
+from lockin.config import DEFAULT_LEAGUE_ID, DEFAULT_SEASON, DEFAULT_USER_ID, Config
 
-load_env_file()
+os.environ.update(
+    LOCKIN_DB=os.getenv("LOCKIN_TEST_DB", "data/lockin-2025.db"),
+    LOCKIN_SEASON=DEFAULT_SEASON,
+    LOCKIN_LEAGUE_ID=DEFAULT_LEAGUE_ID,
+    LOCKIN_USER_ID=DEFAULT_USER_ID,
+    LOCKIN_TZ="America/New_York",
+    LOCKIN_LEDGER="1",
+    LOCKIN_BENCH_AWARE="0",
+    LOCKIN_BENCH_SHADOW="1",
+)
 
 
 @pytest.fixture(scope="session")

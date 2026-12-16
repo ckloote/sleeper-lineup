@@ -1,20 +1,8 @@
 """Command-line surface.
 
-Read-only against Sleeper throughout: the API offers no way to act on your
-behalf, so every recommendation is executed by hand in the app. `digest` and
-`managers` are the two commands that write, and both write only to this
-project's own tables — `recommendations`, `digest_runs`, `manager_scorecards`,
-`manager_decisions`, `roster_strength`.
-
-Three surfaces, three questions, and they are easy to confuse:
-
-    digest      what do I do tonight          -> push notification
-    advice      what did it say               -> a page you can re-read
-    dashboard   who decided well last season  -> a page, retrospective
-    serve       both pages, over HTTP         -> a phone on the LAN or tailnet
-
-`advice` and `dashboard` are readers. Neither recomputes, and for `advice` that
-is a correctness rule rather than a performance one — see lockin/advice.py.
+All roster and lock actions happen manually in Sleeper. The local database
+holds ingestion, decision inputs and outputs, shadow experiments and the
+manager's confirmations. A replay never publishes advice.
 
 The gates (`reconcile`, `verify`, `locks`, `calibrate`, `backtest`) live here
 rather than in the test suite because they need the ingested season and take
@@ -85,6 +73,71 @@ def _parse_weeks(spec: str | None) -> list[int]:
             f"{spec!r} is not a week list: expected '12', '12,13', '1-25', or {CURRENT_WEEKS!r}"
         ) from None
     return out
+
+
+def digest_json(report: digest_mod.Digest, written: int = 0) -> dict:
+    return {
+        "as_of": report.as_of,
+        "week": report.week,
+        "roster_id": report.roster_id,
+        "opponent_roster_id": report.opponent_roster_id,
+        "note": report.note,
+        "schema_version": 2,
+        "run_id": report.run_id,
+        "retrospective": report.retrospective,
+        "forecast_basis": "recommended_locks" if report.p_win is not None else None,
+        "history": "Reconstruction uses revised inputs"
+        if report.retrospective and report.frozen
+        else None,
+        "abstained": report.abstained,
+        "simulations": report.n_sims,
+        "seed": report.seed,
+        "model": report.model,
+        "p_win": report.p_win,
+        "p_win_pass_all": report.p_win_pass_all,
+        "no_simulated_wins_or_ties": report.p_win == 0,
+        "projected": report.my_total,
+        "opponent_projected": report.opponent_total,
+        "margin": report.margin,
+        "banked": {report.names.get(k, k): v for k, v in report.banked.items()},
+        "state_source": report.state_source,
+        "opponent_state": report.opponent_state,
+        "calls": [
+            {
+                "player": c.name,
+                "sleeper_id": c.sleeper_id,
+                "date": projections_mod.date_of(c.day),
+                "score": c.score,
+                "close": c.close,
+                "paired_se": c.paired_se,
+                "points_delta": c.points_delta,
+                "explanation": c.explanation,
+                "action": "LOCK" if c.lock else "PASS",
+                "break_even": c.break_even if np.isfinite(c.break_even) else None,
+                "p_win_lock": c.p_win_lock,
+                "p_win_pass": c.p_win_pass,
+                "expires_utc": c.expires_utc,
+                "said_lock_on": c.said_lock_on,
+            }
+            for c in report.calls
+        ],
+        "standing_rules": [
+            {
+                "player": r.name,
+                "sleeper_id": r.sleeper_id,
+                "night": projections_mod.date_of(r.night),
+                "threshold": r.threshold,
+                "p_clear": None if np.isnan(r.p_clear) else r.p_clear,
+                "idle_nights_assumed": r.idle_nights,
+                "games_after": r.games_after,
+            }
+            for r in report.rules
+        ],
+        "warnings": [
+            {"player": w.name, "kind": w.kind, "detail": w.detail} for w in report.warnings
+        ],
+        "recommendations_written": written,
+    }
 
 
 def _parse_locked(spec: str | None) -> dict[str, float] | None:
@@ -163,6 +216,111 @@ def _season(cfg: Config) -> Iterator[sqlite3.Connection]:
             yield conn
     except db.DatabaseMissing as exc:
         raise _missing_db(exc.db_path) from None
+
+
+@main.command()
+@click.option("--track", type=click.Choice(["recorded", "fixed"]), default="recorded")
+@click.option("--first", type=click.IntRange(1, 25), default=1)
+@click.option("--last", type=click.IntRange(1, 25), default=25)
+@click.option("--paths", type=click.IntRange(2), default=2000)
+@click.option("--seed", "seeds", type=click.IntRange(0), multiple=True, default=[20260815])
+@click.option("--tag-review", is_flag=True, help="Include the historical weeks 5–8 benchmark.")
+@click.option("--roster", type=int)
+@click.option("--json", "as_json", is_flag=True)
+def evaluate(track, first, last, paths, seeds, tag_review, roster, as_json):
+    """Compare policies on matched weeks. Repeat --seed for numerical sensitivity."""
+    from lockin import benchmark
+    from lockin import evaluate as evaluation
+
+    cfg = Config.from_env()
+    if first > last:
+        raise click.UsageError("--first must be no later than --last")
+    with _season(cfg) as conn:
+        rid = roster or digest_mod.roster_for_user(conn, cfg.user_id)
+        if not rid:
+            raise click.ClickException("No roster on file")
+        report = evaluation.evaluate(
+            conn, cfg.season, rid, cfg.snapshot_root, track, first, last, paths, seeds
+        )
+        if tag_review:
+            report["historical_tag_review"] = benchmark.tag_review(conn, cfg.season, rid)
+    click.echo(
+        json.dumps(report, indent=2, allow_nan=False) if as_json else evaluation.render(report)
+    )
+
+
+@main.command()
+@click.option("--run-id", required=True)
+@click.option("--model", type=click.Choice(["ewma", "direct", "revised"]), default="ewma")
+@click.option("--adjust/--no-adjust", default=True, help="Use the availability challenger.")
+@click.option("--conditional", is_flag=True)
+@click.option("--miss", type=click.FloatRange(0, 1), default=0.1)
+@click.option("--budget", type=click.FloatRange(0), default=1.0)
+@click.option("--json", "as_json", is_flag=True)
+@click.option(
+    "--feature",
+    type=click.Choice(
+        ["prior", "usage", "teammates", "pace", "opponent", "rest", "shared-absence"]
+    ),
+)
+@click.option("--prior-db", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def plan(run_id, model, adjust, conditional, miss, budget, as_json, feature, prior_db):
+    """Inspect an experimental strategy on frozen inputs. Never sends or acts."""
+    from lockin import strategy
+
+    if (feature == "prior") != bool(prior_db):
+        raise click.UsageError("Use --feature prior and --prior-db together.")
+    with _season(Config.from_env()) as conn:
+        try:
+            record = strategy.run(
+                conn,
+                run_id,
+                model=model,
+                adjust=adjust,
+                conditional=conditional,
+                miss=miss,
+                budget=budget,
+                feature=feature,
+                prior_db=prior_db,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from None
+    click.echo(
+        json.dumps(record, indent=2, allow_nan=False) if as_json else strategy.render(record)
+    )
+
+
+@main.command()
+@click.option("--run-id")
+@click.option("--date", "as_of")
+@click.option("--roster", type=int)
+@click.option("--json", "as_json", is_flag=True)
+def replay(run_id, as_of, roster, as_json):
+    """Recompute a frozen run or reconstruct a date with revised data."""
+    from lockin.store import frozen
+
+    cfg = Config.from_env()
+    if bool(run_id) == bool(as_of) or (run_id and roster):
+        raise click.UsageError("Choose --run-id or --date [--roster].")
+    with _season(cfg) as conn:
+        if run_id:
+            try:
+                report = frozen.replay(conn, run_id)
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from None
+            basis = "Verified frozen replay"
+        else:
+            rid = roster or digest_mod.roster_for_user(conn, cfg.user_id)
+            if not rid:
+                raise click.ClickException("No roster on file")
+            report = digest_mod.morning(conn, cfg.season, rid, as_of, ledger=cfg.ledger)
+            report.retrospective = True
+            basis = "Date reconstruction uses revised rosters, schedules and statistics"
+    if as_json:
+        click.echo(json.dumps(dict(digest_json(report), replay_basis=basis), indent=2))
+    else:
+        click.echo(basis)
+        click.echo(digest_mod.render(report))
 
 
 @main.command()
@@ -899,6 +1057,7 @@ def managers(as_json: bool, sims: int, names: bool, competitive: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable output.")
 @click.option(
     "--sims",
+    type=click.IntRange(1),
     default=backtest_mod.DEFAULT_PATHS,
     show_default=True,
     help="Simulated paths per decision.",
@@ -915,7 +1074,11 @@ def managers(as_json: bool, sims: int, names: bool, competitive: bool) -> None:
     default=None,
     help="Count swapping in a bench player as part of passing. Default: LOCKIN_BENCH_AWARE.",
 )
+@click.option("--strategy-shadow", is_flag=True, help="Record a separate experimental plan.")
+@click.option("--pre-tip", is_flag=True, help="Only notify about changed calls or new risks.")
 def digest(
+    strategy_shadow: bool,
+    pre_tip: bool,
     as_of: str | None,
     roster: int | None,
     as_json: bool,
@@ -927,9 +1090,8 @@ def digest(
 ) -> None:
     """The daily recommendation: what to lock now, and the standing rules.
 
-    Reconstructs the *morning* of the given date. Nothing on or after it is
-    read — see lockin/digest.py — so this is the same code path that will run
-    live, exercised against the only season that exists.
+    Past dates reconstruct the morning from revised inputs. Use replay
+    --run-id to verify the original decision from frozen evidence.
 
     Pass --locked whenever you know what you have banked. Reconstructing it is a
     chain of near-tied calls and it is the noisiest thing here; supplying it
@@ -966,65 +1128,20 @@ def digest(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from None
+        changed = not pre_tip or (live and digest_mod.material_change(conn, report, now))
         written = (
             0 if no_write else digest_mod.persist(conn, report, state_supplied=banked is not None)
         )
 
     if as_json:
-        click.echo(
-            json.dumps(
-                {
-                    "as_of": report.as_of,
-                    "week": report.week,
-                    "roster_id": report.roster_id,
-                    "opponent_roster_id": report.opponent_roster_id,
-                    "note": report.note,
-                    "p_win": report.p_win,
-                    "projected": report.my_total,
-                    "opponent_projected": report.opponent_total,
-                    "margin": report.margin,
-                    "banked": {report.names.get(k, k): v for k, v in report.banked.items()},
-                    "state_source": report.state_source,
-                    "opponent_state": report.opponent_state,
-                    "calls": [
-                        {
-                            "player": c.name,
-                            "sleeper_id": c.sleeper_id,
-                            "date": projections_mod.date_of(c.day),
-                            "score": c.score,
-                            "action": "LOCK" if c.lock else "PASS",
-                            "break_even": c.break_even if np.isfinite(c.break_even) else None,
-                            "p_win_lock": c.p_win_lock,
-                            "p_win_pass": c.p_win_pass,
-                            "expires_utc": c.expires_utc,
-                            "said_lock_on": c.said_lock_on,
-                        }
-                        for c in report.calls
-                    ],
-                    "standing_rules": [
-                        {
-                            "player": r.name,
-                            "sleeper_id": r.sleeper_id,
-                            "night": projections_mod.date_of(r.night),
-                            "threshold": r.threshold,
-                            "p_clear": None if np.isnan(r.p_clear) else r.p_clear,
-                            "idle_nights_assumed": r.idle_nights,
-                            "games_after": r.games_after,
-                        }
-                        for r in report.rules
-                    ],
-                    "warnings": [
-                        {"player": w.name, "kind": w.kind, "detail": w.detail}
-                        for w in report.warnings
-                    ],
-                    "recommendations_written": written,
-                },
-                indent=2,
-            )
-        )
+        click.echo(json.dumps(digest_json(report, written), indent=2, allow_nan=False))
+        if strategy_shadow and live:
+            _strategy_shadow(cfg, report)
         return
 
     click.echo(digest_mod.render(report))
+    if report.run_id:
+        click.echo(f"  Run {report.run_id}")
     if report.note is None:
         source = {
             "supplied": "banked state as given on the command line",
@@ -1047,9 +1164,31 @@ def digest(
         )
     if (shadow_text := digest_mod.render_shadow(report)) is not None:
         click.echo("\n" + shadow_text)
-    if notify:
+    if notify and changed:
         sent = notify_mod.send(digest_mod.render(report, compact=True), cfg)
         click.echo(f"  notification: {sent}")
+    if strategy_shadow and live:
+        _strategy_shadow(cfg, report)
+
+
+def _strategy_shadow(cfg, report):
+    # Run after the saved digest and notification. A failing experiment
+    # never rolls back the live run or delays a deadline alert.
+    if report.run_id and not report.note:
+        try:
+            from lockin import strategy
+
+            with _season(cfg) as conn:
+                record = strategy.run(conn, report.run_id)
+                conn.executemany(
+                    "INSERT INTO strategy_experiments VALUES (?,?,?)",
+                    [
+                        (report.run_id, k, json.dumps(record[k], allow_nan=False))
+                        for k in ("availability", "strategy")
+                    ],
+                )
+        except Exception as exc:
+            click.echo(f"Strategy shadow failed: {exc}", err=True)
 
 
 @main.command()
@@ -1161,11 +1300,7 @@ def shadow() -> None:
     help="Do not log each request. Errors and refused answers are still logged.",
 )
 def serve(host: str, port: int, roster: int | None, dashboard_db: Path | None, quiet: bool) -> None:
-    """Serve the advice and dashboard pages over HTTP.
-
-    Rendered from the database on each request, so the page cannot be older than
-    the last digest. Read-only, and it never opens a file — `python -m
-    http.server` pointed here would publish `data/lockin.db` and `snapshots/`.
+    """Serve saved advice, lock answers, result confirmations and the dashboard.
 
     Binds all interfaces by default, which is what makes it reachable from a
     phone and from Tailscale. There is no authentication: the network is the
@@ -1192,8 +1327,7 @@ def serve(host: str, port: int, roster: int | None, dashboard_db: Path | None, q
         season=cfg.season,
     )
     click.echo(
-        f"serving roster {roster_id} from {cfg.db_path}"
-        " (read-only, except POST /ledger: lock answers)"
+        f"serving roster {roster_id} from {cfg.db_path} (writes lock answers and weekly results)"
     )
     for url in serve_mod.reachable_addresses(port):
         click.echo(f"  {url}")
@@ -1263,6 +1397,7 @@ def dashboard(out: Path, names: bool) -> None:
 @click.option("--roster", type=int, default=None, help="Roster id. Default: yours.")
 @click.option(
     "--sims",
+    type=click.IntRange(1),
     default=backtest_mod.DEFAULT_PATHS,
     show_default=True,
     help="Simulated paths per decision.",
@@ -1367,6 +1502,14 @@ def explain(
         f"  roster {report.roster_id} v {report.opponent_roster_id}, P(win) {report.p_win:.1%}"
     )
 
+    if report.retrospective:
+        click.echo("  Date reconstruction uses revised inputs.")
+    if report.p_win_pass_all is not None:
+        click.echo(
+            f"  Following all recommended locks above. Pass all {report.p_win_pass_all:.1%}."
+        )
+    if report.p_win == 0:
+        click.echo("  No simulated wins or ties. Elimination is unproven.")
     click.echo("\n  his week")
     for game in games:
         when = projections_mod.date_of(game.day)
@@ -1397,9 +1540,8 @@ def explain(
             f"\n  last night ({projections_mod.date_of(call.day)}): scored {call.score:.1f}"
             f"\n    {verdict} — P(win) {call.p_win_lock:.1%} locking,"
             f" {call.p_win_pass:.1%} passing"
-            f"\n    break-even: score {call.break_even:g} or more; below it, riding is worth more."
-            f"\n    The gap is {call.edge:.2%} of win probability, which is what"
-            f"\n    the call is worth — not the {abs(call.score - call.break_even):.1f} points."
+            f"\n    {call.explanation}"
+            f"\n    Paired SE {call.paired_se:.2%} · lock {call.points_delta:+.1f} expected pts"
         )
         if call.via:
             # Who goes out is read from the lineup the model fielded: re-solving

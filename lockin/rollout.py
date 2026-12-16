@@ -68,6 +68,7 @@ class SimulationCache:
     """`bench_contribution`'s results. Kept apart from ``contributions``: the
     same player and cutoffs mean a different thing on the bench."""
     thresholds: MutableMapping[tuple[str, int], dict[int, float]] = field(default_factory=dict)
+    final_absence: dict[tuple[str, int], float] = field(default_factory=dict)
     misses: int = 0
     ride_unprojectable: bool = False
     """What to do with a player who cannot be projected but has games left.
@@ -149,6 +150,7 @@ class SimulationCache:
             value = np.full(self.n_sims, last.score if last.played else 0.0)
         else:
             try:
+                played = np.ones((self.n_sims, len(games)), dtype=bool)
                 paths = self.source.project_path(
                     sleeper_id,
                     known_through + 1,
@@ -156,6 +158,11 @@ class SimulationCache:
                     [week] * len(remaining),
                     rng=rng,
                     n_paths=self.n_sims,
+                    **(
+                        {"played_out": played}
+                        if isinstance(self.source, EWMAProjectionSource)
+                        else {}
+                    ),
                     dnp_scale=self.dnp_scale.get(week, 1.0),
                 )
             except InsufficientHistory:
@@ -175,7 +182,11 @@ class SimulationCache:
                         remaining, base_policy_thresholds(paths), strict=True
                     )
                 ]
-                value = apply_base_policy(paths, thresholds)
+                value = apply_base_policy(paths, thresholds, played)
+                if act_from == known_through + 1:
+                    self.final_absence[sleeper_id, known_through] = float(
+                        (~played[:, len(remaining) - 1]).mean()
+                    )
                 self.misses += 1
         self.contributions[key] = value
         return value
@@ -222,6 +233,7 @@ class SimulationCache:
         value: np.ndarray | None = None
         if any(g.day >= start for g in ahead):
             try:
+                played = np.ones((self.n_sims, len(games)), dtype=bool)
                 paths = self.source.project_path(
                     sleeper_id,
                     known_through + 1,
@@ -229,6 +241,11 @@ class SimulationCache:
                     [week] * len(ahead),
                     rng=rng,
                     n_paths=self.n_sims,
+                    **(
+                        {"played_out": played}
+                        if isinstance(self.source, EWMAProjectionSource)
+                        else {}
+                    ),
                     dnp_scale=self.dnp_scale.get(week, 1.0) if regular else 1.0,
                 )
             except InsufficientHistory:
@@ -240,7 +257,7 @@ class SimulationCache:
                     float("inf") if game.day < start else threshold
                     for game, threshold in zip(ahead, base_policy_thresholds(paths), strict=True)
                 ]
-                value = apply_base_policy(paths, thresholds)
+                value = apply_base_policy(paths, thresholds, played)
         self.bench_rows[key] = value
         return value
 
@@ -660,7 +677,7 @@ def _make_swaps(
     for pid in unlocked:
         if pid not in chosen:
             del fielded[pid]
-    for pid in chosen:
+    for pid in sorted(chosen):
         if pid not in fielded:
             fielded[pid] = [g for g in bench.games.pop(pid) if g.day > day]
     bench.slot_of = {pid: key for key, pid in plan.fielded.items()}

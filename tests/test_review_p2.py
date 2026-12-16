@@ -93,7 +93,10 @@ def test_unknown_deadline_suppresses_only_affected_calls(live, stamp):
             report = morning(conn, season)
         assert target.sleeper_id not in {c.sleeper_id for c in report.calls}
         assert report.calls == original.calls[1:]
-        assert report.p_win == original.p_win
+        # Suppressing a recommended lock changes the plan, not the pass baseline.
+        assert report.p_win_pass_all == original.p_win_pass_all
+        if target.lock:
+            assert report.p_win != original.p_win
         digest.persist(conn, report)
         saved = advice.latest_run(conn, 1)
         assert any(w[1] == "unknown deadline" for w in saved.warnings)

@@ -1,7 +1,7 @@
 """Serve the pages over HTTP, so a phone can read them.
 
-Two routes, rendered from the database on each request, and one route that
-writes: the advice page's Locked / Passed buttons (`POST /ledger`).
+The advice and dashboard pages read saved data. The two POST routes append
+manual lock answers and weekly result confirmations.
 
 **It never touches the filesystem**, which is the point of writing this rather
 than reaching for `python -m http.server`. Pointed at this project's directory
@@ -17,13 +17,8 @@ producing — a page that is quietly older than the data behind it. The cron sti
 writes `advice.html` for anyone who wants a file, but the served copy cannot go
 stale relative to the last digest.
 
-**Read-only against SQLite, except one insert.** The pages render on a
-connection SQLite opens read-only, so a bug in a renderer cannot corrupt the
-season. The ledger route is the only writer, and all it can do is append one
-answer to `lock_ledger` (`lockin.ledger`): it never creates a table, and it
-records an answer only to a call the database says this roster's live digest
-made this week. WAL means both coexist with the ingest writing at the same
-moment.
+Pages render on a read-only connection. Writers validate the submitted
+form against this roster's database and never create tables.
 
 The ledger exists because Sleeper's matchup poll cannot show a lock, so the
 manager's own answer is the only record of what is banked, and the page is where
@@ -34,7 +29,7 @@ phone" is the entire reason this exists and a loopback default would be a
 command that does nothing. That means the LAN, and it means Tailscale if the
 interface is up — which is the intended way to reach it from outside the house.
 It also means anyone who can route to the host can read your lineup, and record
-an answer to one of this week's calls. There is no authentication here and adding
+a lock answer or weekly score. There is no authentication here and adding
 a password field would only imply more safety than it delivers; the right
 boundary is the network, so do not port-forward it. What the write route does
 check is what a hostile *page* could exploit from your own phone's browser: a
@@ -46,6 +41,8 @@ be discovered.
 
 from __future__ import annotations
 
+import html
+import json
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -54,7 +51,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from lockin import advice as advice_mod
-from lockin import clock
+from lockin import clock, results
 from lockin import dashboard as dashboard_mod
 from lockin import ledger as ledger_mod
 from lockin.store.db import connect, connect_readonly
@@ -99,9 +96,38 @@ class Sources:
 def _advice_page(src: Sources) -> str:
     conn = connect_readonly(src.advice_db)
     try:
-        return advice_mod.render(advice_mod.latest_run(conn, src.roster_id), interactive=True)
+        report = advice_mod.latest_run(conn, src.roster_id)
+        page = advice_mod.render(report, interactive=True)
+        if report and not report.retrospective:
+            page += results.forms(conn, src.season, src.roster_id, src.today())
+            if not report.outdated and report.as_of == src.today():
+                page += preview(conn, report.run_id)
+        return page
     finally:
         conn.close()
+
+
+def preview(conn, run_id):
+    """Only opt-in shadow runs have a preview. Never attach ledger buttons."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='strategy_experiments'").fetchone():
+        return ""
+    try:
+        record = {
+            key: json.loads(value)
+            for key, value in conn.execute(
+                "SELECT experiment,payload FROM strategy_experiments WHERE run_id=?", (run_id,)
+            )
+        }
+        if "strategy" not in record:
+            return ""
+        from lockin.strategy import render
+
+        return (
+            "<details><summary>Research preview · excluded from live advice</summary>"
+            '<pre style="white-space:pre-wrap">' + html.escape(render(record)) + "</pre></details>"
+        )
+    except Exception:
+        return "<p>Research preview unavailable.</p>"
 
 
 MAX_BODY = 1024
@@ -150,6 +176,40 @@ def parse_answer(body: bytes) -> dict[str, str]:
     if not out["game_day"].isdigit():
         raise Refused(400, "game_day must be a day number")
     return out
+
+
+def record_result(src, body):
+    try:
+        form = parse_qs(body.decode("ascii"), keep_blank_values=True, strict_parsing=True)
+        form.setdefault("notes", [""])
+        keys = {"week", "mine", "theirs", "notes"}
+        if set(form) not in (keys, keys | {"override"}) or any(len(x) != 1 for x in form.values()):
+            raise ValueError
+        if "override" in form and form["override"] != ["1"]:
+            raise ValueError
+        conn = connect(src.advice_db, create=False)
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='weekly_results'"
+            ).fetchone():
+                raise Refused(503, "run lockin digest first")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                results.append(
+                    conn,
+                    src.season,
+                    src.roster_id,
+                    src.today(),
+                    int(form["week"][0]),
+                    float(form["mine"][0]),
+                    float(form["theirs"][0]),
+                    "override" in form,
+                    form["notes"][0],
+                )
+        finally:
+            conn.close()
+    except ValueError as exc:
+        raise Refused(400, "invalid result or week") from exc
 
 
 def record_answer(src: Sources, answer: dict[str, str]) -> None:
@@ -230,11 +290,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         route = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if route != advice_mod.LEDGER_ROUTE:
+        if route not in (advice_mod.LEDGER_ROUTE, "/result"):
             self._respond(404, NOT_FOUND)
             return
         try:
-            self._answer()
+            self._answer(route)
         except Refused as exc:
             self.log_error("ledger refused (%d): %s", exc.status, exc)
             self._respond(exc.status, f"<!doctype html><meta charset=utf-8><p>Not recorded: {exc}")
@@ -249,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _answer(self) -> None:
+    def _answer(self, route) -> None:
         if not same_origin(self.headers, self.headers.get("Host")):
             raise Refused(403, "not posted from this server's page")
         kind = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -261,7 +321,11 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(411, "Content-Length required") from None
         if length < 0 or length > MAX_BODY:
             raise Refused(413, "too large")
-        record_answer(self.sources, parse_answer(self.rfile.read(length)))
+        body = self.rfile.read(length)
+        if route == "/result":
+            record_result(self.sources, body)
+        else:
+            record_answer(self.sources, parse_answer(body))
 
     def _respond(self, status: int, body: str) -> None:
         payload = body.encode("utf-8")

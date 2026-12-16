@@ -3,9 +3,11 @@
 A daily lock/pass assistant for Sleeper NBA Lock-In leagues. It recommends whether
 to bank a completed game's score and gives score thresholds for future nights.
 You choose your starters and make every lock yourself in Sleeper, then record it
-on the advice page. This tool does not change your team or provide start/sit advice.
+on the advice page. Lineup experiments are available for review separately.
+Every team change still happens manually in Sleeper.
 
-**Release: 0.3.1.** Ready for supervised live use; 1.0 is reserved for proven live
+**Release: 0.4.0.** The strategy experiments are opt-in.
+Version 1.0 is reserved for proven live
 operation. See [release notes](CHANGELOG.md) and the [version policy](docs/releases.md).
 
 ## Start here
@@ -61,9 +63,9 @@ uv run --frozen lockin serve --dashboard-db data/lockin-2025.db
 Open `http://<host>:8080/`. The optional `--dashboard-db` keeps last season's
 manager dashboard available at `/dashboard`; omit it if you have no previous
 season database. `serve` displays saved runs and does not generate new advice.
-Its one write is your answers to the calls (**Locked** / **Passed**, see
-[Recording your locks](#recording-your-locks)). A standalone HTML file from
-`uv run --frozen lockin advice` shows the calls but cannot record answers.
+It accepts [lock answers](#recording-your-locks) and [weekly result confirmations](#weekly-results).
+Anyone who can reach the service can submit both. Keep it on a trusted network.
+Standalone HTML from `uv run --frozen lockin advice` is read-only.
 
 For cron, notifications, a persistent web service and log rotation, follow the
 [deployment guide](docs/deployment.md). Schedule ingest before the morning digest,
@@ -77,10 +79,10 @@ uses 06:30 ingest and 09:00 digest in the host's Eastern timezone.
 |---|---|---|
 | Opening days | Ingest and save a digest every morning. Confirm injury captures and matchup polls accumulate daily. | The digest abstains until at least 400 player-games exist league-wide and its other data checks pass. |
 | Advice begins | Read the calls, and answer each LOCK call on the served page (**Locked** or **Passed**) once you have decided. | Advice becomes available. Banked state comes from your answers. |
-| Each finalized week | Run `uv run --frozen lockin shadow`, normally on Monday after ingest. | The report checks each morning's calls and banked state against your recorded answers and the box scores. |
+| Each finalized week | Confirm the final totals from the app. Run `uv run --frozen lockin shadow`, normally on Monday after ingest. | The report checks each morning's calls and banked state against your recorded answers and the box scores. |
 | Two full consecutive clean weeks | Confirm the shadow report explicitly says its gate passes. | You can stop the daily manual `BANKED` cross-check. Keep the daily jobs, your answers and the weekly shadow review. |
 | Around week 5 | Run `uv run --frozen lockin calibrate --cold-start`. | Checks whether the initial 400-player-game threshold was adequate for this season. A failure needs investigation and adjustment before trusting early-season calibration. |
-| Around week 10 or later | Review whether enough availability history exists to develop and validate start/sit advice. | Nothing switches on automatically. Start/sit needs its own implementation and validation gate. |
+| After four complete weeks of frozen decisions | Review the recorded evaluation and any rotation experiments. | Model changes require prospective evidence and review. Nothing switches on automatically. |
 | Season end | Preserve the database and snapshots; run retrospective analysis if wanted. | Keep this season separate when configuring the next one. |
 
 ### Every morning
@@ -103,6 +105,18 @@ the page. A threshold of `11.5 or more`
 includes 11.5. Future rules assume you make no intervening locks; rerun the digest
 when you need advice reflecting updated inputs or state.
 
+The headline, totals and margin assume you make **all** the recommended locks.
+“Pass all” retains existing locks and declines every open score. Each individual
+call still compares locking one player with passing. Close calls use expected
+points within two paired simulation standard errors and keep flexibility on a
+points tie. Zero simulated wins and ties cannot prove elimination. A missing
+deadline or uncertain start suppresses the call.
+
+For an optional refresh before tip, ingest again and run
+`uv run --frozen lockin digest --pre-tip --notify`. This compares with the previous
+successful run today and sends only changed lock advice or new material risks.
+It requires an earlier digest and does not schedule a job.
+
 If the digest abstains, follow its explanation and check `logs/ingest.log` and
 `logs/digest.log`. Old advice, expired calls and historical replays are not current
 instructions. Missing or ambiguous data should be resolved before relying on a call.
@@ -124,7 +138,62 @@ nothing is passing.
   shows the answers as they stood that morning and takes none.
 
 `--locked` still overrides the ledger, and `LOCKIN_LEDGER=0` goes back to reading
-the poll.
+the poll. After a ledger change, the served page marks the forecast outdated
+until the next digest.
+
+### Weekly results
+
+Once Sleeper has scored a completed week, open **Weekly results** on the served
+page. Enter both final scores from the app. Mark any commissioner override and
+add optional correction notes. Saving again appends a correction. The latest
+confirmation takes precedence over inferred totals. Disputed and unavailable
+results stay out of recorded matchup comparisons until resolved.
+
+### Replay and evaluate
+
+Take a verified backup before upgrading. The next write job applies additive
+schema changes. Each saved digest keeps a compressed, deduplicated copy of its
+decision inputs in the season database. Preserve that database and the matching
+engine version. The CLI and page show the run ID.
+
+```bash
+uv run --frozen lockin replay --run-id RUN_ID
+uv run --frozen lockin replay --date 2026-12-09
+uv run --frozen lockin evaluate --track recorded --json
+uv run --frozen lockin evaluate --track fixed --first 2 --last 8 --seed 20260815 --seed 20260816
+uv run --frozen lockin evaluate --tag-review
+```
+
+Run-ID replay verifies frozen inputs and the recomputed decision. Earlier
+runs support date reconstruction only, which can reflect revised data.
+Digest JSON version 2 includes `run_id`, plan `p_win`, `p_win_pass_all` and
+paired uncertainty. Unresolved break-even scores are null.
+
+Recorded evaluation requires a usable frozen morning for each day of the week.
+Fixed evaluation uses historical final lineups for comparison with prior work.
+Half credit is given for ties. Each simulation seed uses the same eligible
+roster-weeks. See the [roadmap and evidence](docs/implementation-plan-v2.md)
+for sample sizes, limitations and promotion criteria.
+
+### Strategy research
+
+Add `--strategy-shadow` to a live digest to store a separate experiment after
+the regular digest and notification. The served page has a collapsed preview.
+The experiment never submits an answer, sends an experimental alert or changes
+the default recommendations. To compare alternatives on a saved live run, use
+
+```bash
+uv run --frozen lockin plan --run-id RUN_ID --miss 0.1 --budget 1
+uv run --frozen lockin plan --run-id RUN_ID --model direct --no-adjust
+uv run --frozen lockin plan --run-id RUN_ID --model revised --conditional --json
+uv run --frozen lockin plan --run-id RUN_ID --feature prior --prior-db data/lockin-2025.db
+```
+
+WAIT requires keeping the player in his slot until the next scheduled morning.
+If you expect to miss it, use the immediate fallback now. The default missed
+check probability is 10%. The budget in seconds applies to lineup search.
+Use `--feature` for one sensitivity trial at a time. A prior-season trial
+also depends on the supplied archive. Keep it unchanged for repeat runs.
 
 ### The shadow gate
 
@@ -200,6 +269,7 @@ not opening-week readiness checks.
 - [Opening-day checklist](docs/day-one.md): rollover, first ingest and live validation.
 - [Deployment guide](docs/deployment.md): daily jobs, notifications, service and backups.
 - [Implementation record](docs/implementation-plan.md): model evidence and limitations.
+- [Strategy roadmap](docs/implementation-plan-v2.md) tracks current evidence and decisions.
 - [Architecture](docs/sleeper-lockin-engine-architecture.md): design details.
 
 For development checks:
@@ -209,3 +279,7 @@ uv run --frozen pytest
 uv run --frozen ruff check lockin tests
 uv run --frozen ruff format --check lockin tests
 ```
+
+The archived-season suite uses a private backup of `data/lockin-2025.db`.
+Set `LOCKIN_TEST_DB` to point to another copy of that season. December review
+fixtures also read `data/lockin-2026.db` when available.

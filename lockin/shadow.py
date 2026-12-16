@@ -860,8 +860,14 @@ def _forecasts(conn: sqlite3.Connection, report: ShadowReport, runs: list[sqlite
         if run["p_win"] is not None and run["opponent_roster_id"] is not None:
             last[(run["roster_id"], run["as_of"])] = run
     for run in last.values():
-        mine = _final_points(conn, run["week"], run["roster_id"])
-        theirs = _final_points(conn, run["week"], run["opponent_roster_id"])
+        from lockin.results import confirmed
+
+        row = confirmed(conn, run["week"], run["roster_id"], run["opponent_roster_id"])
+        if row:
+            mine, theirs = row[:2]
+        else:
+            mine = _final_points(conn, run["week"], run["roster_id"])
+            theirs = _final_points(conn, run["week"], run["opponent_roster_id"])
         if mine is None or theirs is None:
             continue
         outcome = 1.0 if mine > theirs else 0.0 if mine < theirs else 0.5

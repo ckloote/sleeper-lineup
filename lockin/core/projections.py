@@ -640,7 +640,10 @@ class EWMAProjectionSource:
         if p.form_sd > 0:
             # Median-preserving: widen the line without shifting its centre.
             scale = scale * (np.exp(rng.normal(0.0, p.form_sd, n)) if form is None else form)
-        return score_matrix(_coerce_line(donor_comps * scale[:, None]), self.scoring)
+        return score_matrix(self._line(donor_comps * scale[:, None]), self.scoring)
+
+    def _line(self, lines):
+        return _coerce_line(lines)
 
     def project_path(
         self,
@@ -652,6 +655,9 @@ class EWMAProjectionSource:
         rng: np.random.Generator,
         n_paths: int | None = None,
         dnp_scale: float = 1.0,
+        played_out: np.ndarray | None = None,
+        availability=None,
+        uniforms: np.ndarray | None = None,
     ) -> np.ndarray:
         """Joint draws over a player's remaining games. ``(n_paths, len(game_days))``.
 
@@ -712,7 +718,12 @@ class EWMAProjectionSource:
                 p_dnp = model.predict(dnp_feature_matrix(days, played, int(day), int(week)))
             if dnp_scale != 1.0:
                 p_dnp = np.clip(p_dnp * dnp_scale, 0.0, 1.0)
-            plays = rng.random(n) >= p_dnp
+            if availability is not None:
+                p_dnp = availability.adjust(sleeper_id, day, p_dnp)
+            u = rng.random(n)
+            plays = (u if uniforms is None else uniforms[:, g]) >= p_dnp
+            if played_out is not None:
+                played_out[:, g] = plays
             scores = self._draw_played_scores(sleeper_id, hist, as_of, rng, n, form=form)
             out[:, g] = np.where(plays, scores, 0.0)
 

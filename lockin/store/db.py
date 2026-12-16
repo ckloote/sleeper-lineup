@@ -106,6 +106,7 @@ def connect(db_path: Path, *, create: bool = True) -> sqlite3.Connection:
 # EXISTS will not add them to a database that already exists, so they are
 # applied explicitly. Additive only — nothing here drops or retypes.
 _ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "rosters": {"reserve": "INTEGER"},
     "game_links": {"occurred": "INTEGER", "is_exhibition": "INTEGER", "state": "TEXT"},
     "nba_schedule": {"status": "INTEGER"},
     "box_scores": {"is_team_row": "INTEGER"},
@@ -128,6 +129,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
     # Without it, two rosters digested on the same day interleave into one
     # undistinguishable list. Nullable, so the rows written before it survive.
     "recommendations": {
+        "close_call": "INTEGER",
+        "paired_se": "REAL",
+        "points_delta": "REAL",
+        "score": "REAL",
         "roster_id": "INTEGER",
         "run_id": "TEXT",
         "expires_utc": "TEXT",
@@ -135,6 +140,7 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "games_after": "INTEGER",
     },
     "digest_runs": {
+        "p_win_pass_all": "REAL",
         "last_ingest_at": "TEXT",
         "run_id": "TEXT",
         "state_source": "TEXT",

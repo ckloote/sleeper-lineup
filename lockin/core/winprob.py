@@ -44,7 +44,17 @@ def win_probability(mine: np.ndarray, theirs: np.ndarray) -> float:
     """
     if len(mine) != len(theirs):
         raise ValueError(f"paired samples required, got {len(mine)} and {len(theirs)}")
-    return float((mine > theirs).mean() + 0.5 * (mine == theirs).mean())
+    return int(half_wins(mine, theirs).sum()) / (2 * len(mine))
+
+
+def half_wins(mine: np.ndarray, theirs: np.ndarray) -> np.ndarray:
+    """Exact units keep a tied decision tied on every sample size."""
+    return (mine > theirs).astype(np.int8) + (mine >= theirs)
+
+
+def paired_error(delta: np.ndarray) -> float:
+    """Monte Carlo standard error in probability units, given paired half-wins."""
+    return float(delta.std(ddof=1) / (2 * np.sqrt(len(delta)))) if len(delta) > 1 else 0.5
 
 
 def base_policy_thresholds(paths: np.ndarray) -> list[float]:
@@ -60,7 +70,9 @@ def base_policy_thresholds(paths: np.ndarray) -> list[float]:
     return [*out, float("inf")]
 
 
-def apply_base_policy(paths: np.ndarray, thresholds: Sequence[float]) -> np.ndarray:
+def apply_base_policy(
+    paths: np.ndarray, thresholds: Sequence[float], played: np.ndarray | None = None
+) -> np.ndarray:
     """What each simulated week counts under the base policy. ``(n_paths,)``.
 
     Banks the first game beating its threshold, otherwise rides to the last —
@@ -76,6 +88,8 @@ def apply_base_policy(paths: np.ndarray, thresholds: Sequence[float]) -> np.ndar
     done = np.zeros(len(paths), dtype=bool)
     for k, threshold in enumerate(thresholds):
         fires = ~done & (paths[:, k] > threshold)
+        if played is not None:
+            fires &= played[:, k]
         counted[fires] = paths[fires, k]
         done |= fires
     return counted
@@ -86,10 +100,13 @@ class RolloutDecision:
     lock: bool
     p_win_lock: float
     p_win_pass: float
+    close: bool = False
+    paired_se: float = 0.0
+    points_delta: float = 0.0
 
     @property
     def edge(self) -> float:
-        """Win probability gained by taking the recommended action."""
+        """Absolute difference in the paired win forecasts."""
         return abs(self.p_win_lock - self.p_win_pass)
 
 
@@ -122,10 +139,24 @@ def evaluate_lock(
     share ``contributions`` exactly as before.
     """
     others = contributions.sum(axis=0) - contributions[player]
-    p_pass = win_probability(banked + others + contributions[player], opponent)
     rest = others if others_if_locked is None else others_if_locked
-    p_lock = win_probability(banked + rest + lock_value, opponent)
-    return RolloutDecision(lock=p_lock > p_pass, p_win_lock=p_lock, p_win_pass=p_pass)
+    passing = banked + others + contributions[player]
+    locking = banked + rest + lock_value
+    a, b = half_wins(locking, opponent), half_wins(passing, opponent)
+    delta = a - b
+    n = len(delta)
+    se = paired_error(delta)
+    gap = int(delta.sum())
+    close = abs(gap) <= 4 * n * se
+    points = float((locking - passing).mean())
+    return RolloutDecision(
+        points > 0 if close else gap > 0,
+        int(a.sum()) / (2 * n),
+        int(b.sum()) / (2 * n),
+        close,
+        se,
+        points,
+    )
 
 
 SCORE_STEP = 0.5
@@ -142,39 +173,26 @@ def lock_threshold(
     *,
     others_if_locked: np.ndarray | None = None,
 ) -> float:
-    """The lowest score worth banking — the standing rule.
+    """Search the half-point grid with the very same paired decision rule.
 
-    *"Lock Player X tonight if he scores 47 or more."* This is a first-class
-    output (§11), not a diagnostic: it is what makes a missed check-in survivable.
-
-    **It must agree with** :func:`evaluate_lock` **exactly**, and used not to.
-    That was a closed form — the ``p_pass``-quantile of the deficit ``D =
-    opponent − banked − others`` — which interpolates between samples and
-    ignores that `win_probability` counts a tie as half a win. At the edges the
-    two parted: passing already winning every simulation returned max(D), so a
-    score above it printed as a lock while `evaluate_lock` said pass (review
-    2026-09-23: continuation 20, opponent 10, score 11 — threshold 10, PASS).
-
-    So it is computed from the same tie-aware quantity on the same grid scores
-    live on. Locking at *S* is worth P(S > D) + ½P(S = D), a step function
-    that only moves at a grid score at or just above some D; the threshold is
-    the first such score whose value strictly beats passing. Strictly, because
-    `evaluate_lock` does: **an indifferent decision passes.** When no score
-    beats passing — the matchup is already won in every simulation — there is
-    no rule to give, and the answer is +inf rather than a number that invites a
-    pointless lock.
-
-    ``others_if_locked`` is as in :func:`evaluate_lock`, and must be passed the
-    same way for the two to agree.
+    No win target is displayed when passing already wins on every path.
+    An immediate close call is explained by its points comparison instead.
     """
     others = contributions.sum(axis=0) - contributions[player]
-    p_pass = win_probability(banked + others + contributions[player], opponent)
     rest = others if others_if_locked is None else others_if_locked
-    deficit = np.sort(opponent - banked - rest)
-    on_grid = np.ceil(deficit / SCORE_STEP - 1e-9) * SCORE_STEP
-    candidates = np.unique(np.concatenate([on_grid, on_grid + SCORE_STEP]))
-    below = np.searchsorted(deficit, candidates, side="left")
-    through = np.searchsorted(deficit, candidates, side="right")
-    p_lock = (below + 0.5 * (through - below)) / len(deficit)
-    better = np.nonzero(p_lock > p_pass)[0]
-    return float(candidates[better[0]]) if len(better) else float("inf")
+    passing = banked + others + contributions[player]
+    if np.all(passing > opponent):
+        return float("inf")
+    deficit = opponent - banked - rest
+    points = float((passing - banked - rest).mean())
+    low = int(np.floor(min(points, deficit.min()) / SCORE_STEP)) - 1
+    high = int(np.ceil(max(points, deficit.max()) / SCORE_STEP)) + 1
+    while high - low > 1:
+        mid = (high + low) // 2
+        if evaluate_lock(
+            banked, contributions, player, mid * SCORE_STEP, opponent, others_if_locked=rest
+        ).lock:
+            high = mid
+        else:
+            low = mid
+    return high * SCORE_STEP

@@ -279,51 +279,52 @@ def check_team_rows(conn: sqlite3.Connection) -> Check:
 
 
 def check_snapshot_drift(season: str, snapshot_root: Path) -> Check:
-    """Has Sleeper rewritten any week since we first observed it?
+    """Count reversions too. Never compare in-progress readings with final scores."""
+    from collections import defaultdict
 
-    Advisory: today's data is canonical by decision (implementation-plan.md
-    §12), so drift does not fail the run. What matters is that it is never
-    silent — a mutation that nobody notices is one that quietly invalidates the
-    backtest's human baseline.
-
-    Compares the EARLIEST snapshot of each week against the latest, so the
-    reported figure is total drift since first observation, not since last run.
-    """
-    weeks_with_history = 0
-    drifted: list[str] = []
-    total_changed = 0
-
+    details = []
+    varied = flips = covered = measured = 0
     for week in sorted(EXPECTED_WEEKS):
-        paths = snapshots.list_snapshots(snapshot_root, snapshots.MATCHUPS, season, week)
-        if len(paths) < 2:
+        paths = snapshots.final_snapshots(snapshot_root, snapshots.MATCHUPS, season, week)
+        if not paths:
             continue
-        weeks_with_history += 1
-        first = snapshots.load_snapshot(paths[0])
-        last = snapshots.load_snapshot(paths[-1])
-        changes = snapshots.diff_counted(first, last)
-        if changes:
-            total_changed += len(changes)
-            drifted.append(
-                f"week {week}: {len(changes)} starter values changed since"
-                f" {paths[0].stem} (e.g. roster {changes[0][0]} player {changes[0][1]}"
-                f" {changes[0][2]} -> {changes[0][3]})"
-            )
-
-    covered = sum(
-        1
-        for week in EXPECTED_WEEKS
-        if snapshots.list_snapshots(snapshot_root, snapshots.MATCHUPS, season, week)
-    )
-    detail = f"{covered}/{len(EXPECTED_WEEKS)} weeks snapshotted"
-    if weeks_with_history:
-        detail += f", {weeks_with_history} with >1 observation, {total_changed} values drifted"
-    else:
-        detail += ", no week yet observed twice"
+        covered += 1
+        starters = defaultdict(list)
+        winners = defaultdict(set)
+        rosters = set()
+        for path in paths:
+            payload = snapshots.load_snapshot(path)
+            values = snapshots.counted_values(payload)
+            rosters.add(frozenset(values))
+            for key, value in values.items():
+                if value is not None:
+                    starters[key].append(value)
+            pairs = defaultdict(list)
+            for team in payload:
+                if team.get("matchup_id") is not None and team.get("points") is not None:
+                    pairs[team["matchup_id"]].append((team["roster_id"], team["points"]))
+            for teams in pairs.values():
+                if len(teams) == 2:
+                    (a, x), (b, y) = sorted(teams)
+                    if x != y:
+                        winners[a, b].add(x > y)
+        changes = sum(len(set(v)) > 1 for v in starters.values())
+        compared = sum(len(v) > 1 for v in starters.values())
+        reversals = sum(len(v) > 1 for v in winners.values())
+        measured += bool(compared)
+        varied += changes
+        flips += reversals
+        label = f"{changes}/{compared} values varied" if compared else "unmeasured"
+        details.append(
+            f"week {week}: {len(paths)} versions, {label}, "
+            f"{len(rosters)} lineups, {reversals} winner reversals"
+        )
     return Check(
-        name="upstream drift since first observation (advisory)",
+        name="post-final drift (advisory)",
         passed=True,
-        detail=detail,
-        offenders=drifted[:20],
+        detail=f"{covered} weeks with final snapshots, {measured} comparable, "
+        f"{varied} variable starter values, {flips} winner reversals",
+        offenders=details,
     )
 
 

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0 — 2026-12-15
+
+- The digest now forecasts the combined recommended locks and shows passing
+  on everything separately. Close calls use paired simulation uncertainty,
+  then expected points. An unresolved call explains the tradeoff and omits
+  its numerical target. Digest JSON moves to schema version 2.
+- Live advice checks evidence of a start and the next tipoff. A ledger change
+  marks the saved forecast outdated. Schedule revisions clear obsolete tips.
+  Reconciliation checks all post-final versions, including reversions.
+- New runs store deduplicated decision inputs. `lockin replay --run-id`
+  reconstructs and verifies the saved run. Date reconstruction still uses
+  revised data. The served page accepts final scores and corrections at
+  `POST /result`. Confirmed totals take precedence and competing polls remain
+  visible. Back up the season database before applying the additive schema.
+- `lockin evaluate` reports fixed-lineup and recorded comparisons separately.
+  `lockin plan` and `digest --strategy-shadow` offer a research preview of
+  injury, projection, joint lock, WAIT, rotation and opponent experiments.
+  `digest --pre-tip --notify` filters repeat alerts after a fresh ingest.
+- **No experimental policy was promoted.** No complete frozen week exists
+  yet. Joint calls differed from rollout four times in the archived holdout
+  and eight times in the current fixed-lineup sample. The
+  [implementation record](docs/implementation-plan-v2.md) details the evidence
+  and remaining limits.
+- Validation on the Pi passed 907 tests. The external ntfy round trip was
+  skipped. Ruff checks, both distribution builds, replay under two hash
+  seeds and migration checks on backups of both seasons passed.
+
 ## 0.3.1 — 2026-12-03
 
 - **`lockin serve --quiet` keeps its error log.** The flag was meant to drop the

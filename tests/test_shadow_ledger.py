@@ -6,7 +6,6 @@ keeps rewriting. A LOCK call nobody answered blocks the week.
 
 from __future__ import annotations
 
-import shutil
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -103,7 +102,8 @@ def test_a_ledger_week_is_judged_by_its_answers(played):
 def test_an_unanswered_lock_call_blocks_the_week(played, tmp_path):
     season, cfg, _, passed = played
     copy = config_for(tmp_path, season)
-    shutil.copy(cfg.db_path, copy.db_path)
+    with connect(cfg) as source, connect(copy) as target:
+        source.backup(target)
     pid, day = passed[0]
     with connect(copy) as conn:
         conn.execute("DELETE FROM lock_ledger WHERE sleeper_id = ? AND game_day = ?", (pid, day))
@@ -136,7 +136,8 @@ def test_each_ledger_verdict(action, answers, expected):
 def copy_of(played, tmp_path):
     season, cfg, taken, passed = played
     copy = config_for(tmp_path, season)
-    shutil.copy(cfg.db_path, copy.db_path)
+    with connect(cfg) as source, connect(copy) as target:
+        source.backup(target)
     return season, copy, taken
 
 

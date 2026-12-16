@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS db_identity (
 );
 
 CREATE TABLE IF NOT EXISTS rosters (
+    reserve INTEGER,
     league_id       TEXT NOT NULL,
     roster_id       INTEGER NOT NULL,
     owner_id        TEXT,
@@ -486,6 +487,7 @@ CREATE TABLE IF NOT EXISTS roster_strength (
 -- on. The vocabulary is left here because the finding is about today's blind
 -- spot (an empty `player_status`), not about the idea.
 CREATE TABLE IF NOT EXISTS recommendations (
+    close_call INTEGER, paired_se REAL, points_delta REAL, score REAL,
     generated_at    TEXT NOT NULL,
     week            INTEGER NOT NULL,
     roster_id       INTEGER,         -- nullable: rows written before this column
@@ -521,6 +523,7 @@ CREATE TABLE IF NOT EXISTS recommendations (
 -- Keyed by (generated_at, roster_id) rather than by date: re-running is a second
 -- opinion, not a correction, and both are kept.
 CREATE TABLE IF NOT EXISTS digest_runs (
+    p_win_pass_all REAL,
     generated_at        TEXT NOT NULL,
     roster_id           INTEGER NOT NULL,
     as_of               TEXT NOT NULL,   -- the morning being reconstructed
@@ -682,3 +685,64 @@ CREATE TABLE IF NOT EXISTS ingest_stats_fetches (
     finished_at TEXT NOT NULL,
     PRIMARY KEY (run_id, week)
 );
+
+-- Compressed, content-addressed batches of rows. Identical inputs are shared by runs.
+CREATE TABLE IF NOT EXISTS decision_chunks (
+    digest TEXT PRIMARY KEY,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decision_inputs (
+    run_id TEXT PRIMARY KEY,
+    manifest TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    output_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weekly_results (
+    entry_id INTEGER PRIMARY KEY,
+    week INTEGER NOT NULL,
+    roster_id INTEGER NOT NULL,
+    opponent_id INTEGER NOT NULL,
+    mine REAL NOT NULL,
+    theirs REAL NOT NULL,
+    commissioner_override INTEGER NOT NULL CHECK (commissioner_override IN (0,1)),
+    notes TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS strategy_experiments (
+    run_id TEXT NOT NULL,
+    experiment TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (run_id, experiment)
+);
+
+-- A correction or a repeat observation always creates another row.
+CREATE TRIGGER IF NOT EXISTS weekly_results_no_update
+BEFORE UPDATE ON weekly_results
+BEGIN
+    SELECT RAISE(ABORT, 'weekly_results is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS weekly_results_no_delete
+BEFORE DELETE ON weekly_results
+BEGIN
+    SELECT RAISE(ABORT, 'weekly_results is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS decision_inputs_no_update
+BEFORE UPDATE ON decision_inputs
+BEGIN
+    SELECT RAISE(ABORT, 'decision_inputs is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS decision_inputs_no_delete
+BEFORE DELETE ON decision_inputs
+BEGIN
+    SELECT RAISE(ABORT, 'decision_inputs is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS decision_chunks_no_update
+BEFORE UPDATE ON decision_chunks
+BEGIN
+    SELECT RAISE(ABORT, 'decision_chunks is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS decision_chunks_no_delete
+BEFORE DELETE ON decision_chunks
+BEGIN
+    SELECT RAISE(ABORT, 'decision_chunks is append-only');
+END;

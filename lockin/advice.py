@@ -61,6 +61,19 @@ class Item:
     answer: str | None = None
     """LOCK or PASS as recorded in the ledger, or None if unanswered."""
     answered_at: str | None = None
+    close: bool = False
+    points_delta: float | None = None
+    score: float | None = None
+
+    def target(self) -> str:
+        if self.close:
+            points = (
+                f"Lock {self.points_delta:+.1f} expected pts"
+                if self.points_delta
+                else "Points tied · stay flexible"
+            )
+            return "Close · win edge unresolved<br>" + points
+        return "ride" if self.threshold is None else f"score {self.threshold:g} or more"
 
     def expired(self, now: datetime) -> bool:
         return self.deadline_status(now) == "closed"
@@ -133,6 +146,8 @@ class Run:
     """The week's answers belong on this page: the run read the ledger, or it
     abstained before reading any state while the ledger is in use. An abstention
     is exactly the morning a lock still needs recording."""
+    p_win_pass_all: float | None = None
+    outdated: bool = False
     ledger_read_at: str | None = None
     """The moment this run's advice reflects the ledger as of."""
 
@@ -262,6 +277,9 @@ def latest_run(conn: sqlite3.Connection, roster_id: int) -> Run | None:
             action=r["action"],
             for_day=r["for_day"],
             threshold=r["threshold"],
+            close=bool(dict(r).get("close_call")),
+            points_delta=dict(r).get("points_delta"),
+            score=dict(r).get("score"),
             ev_lock=r["ev_lock"],
             ev_pass=r["ev_pass"],
             rationale=r["rationale"] or "",
@@ -314,6 +332,16 @@ def latest_run(conn: sqlite3.Connection, roster_id: int) -> Run | None:
         week=row["week"],
         opponent_roster_id=row["opponent_roster_id"],
         p_win=row["p_win"],
+        p_win_pass_all=get("p_win_pass_all"),
+        outdated=bool(
+            not replayed
+            and ledger_on
+            and ledger_mod.has_table(conn)
+            and conn.execute(
+                "SELECT 1 FROM lock_ledger WHERE week=? AND roster_id=? AND recorded_at>=? LIMIT 1",
+                (row["week"], roster_id, known),
+            ).fetchone()
+        ),
         projected=row["projected"],
         opponent_projected=row["opponent_projected"],
         margin_p10=row["margin_p10"],
@@ -747,7 +775,8 @@ def render(
             f'<td class=act><span class="tag {"lock" if i.action == "LOCK" else "pass"}">'
             f"{i.action}</span></td>"
             f"<td class=who>{html.escape(i.name)}"
-            f"<div class=game>{date_of(i.for_day)} game</div>{_deadline(i, now)}"
+            f"<div class=game>{date_of(i.for_day)} game"
+            f"{'' if i.score is None else f' · {i.score:g} pts'}</div>{_deadline(i, now)}"
             f"{_said_lock(i, run.ledger, run.answered_since(i))}"
             + (
                 _controls(i, interactive, still_open=not run.answered_since(i))
@@ -756,7 +785,7 @@ def render(
             )
             + "</td>"
             "<td class=num>"
-            f"{'ride' if i.threshold is None else f'score {i.threshold:g} or more'}</td>"
+            f"{i.target()}</td>"
             f"<td class=num>{'' if i.edge is None else f'{i.edge:.1%}'}</td>"
             "</tr>"
             for i in sorted(calls, key=lambda x: (x.expired(now), -(x.edge or 0)))
@@ -815,7 +844,7 @@ def render(
             f"<p class=hint>{hint} &lsquo;Break-even&rsquo; is the score he would have"
             " needed for locking to be correct.</p>"
             "<table><thead><tr><th></th><th>Player</th>"
-            "<th class=num>Break-even</th><th class=num>Worth</th></tr></thead>"
+            "<th class=num>Break-even</th><th class=num>Win gap</th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
         )
 
@@ -914,9 +943,22 @@ def render(
         projected = ""
         if run.projected is not None and run.opponent_projected is not None:
             projected = f"<div>projected {run.projected:.0f} v {run.opponent_projected:.0f}</div>"
+        label = (
+            f"<div>Following recommended locks · pass all {run.p_win_pass_all:.1%}</div>"
+            if run.p_win_pass_all is not None
+            else "<div>Legacy forecast · pass all</div>"
+        )
+        if run.p_win == 0:
+            label += "<div>No simulated wins or ties. Elimination is unproven.</div>"
+        if run.outdated:
+            label = (
+                '<p class="banner stale">Forecast outdated. Ledger changed. Refresh the digest.</p>'
+                + label
+            )
+        precision = 1 if run.p_win_pass_all is not None else 0
         state = (
-            "<div class=state>"
-            f"<div class=pwin>{run.p_win:.0%}</div>"
+            f"<div class=state>{label}"
+            f"<div class=pwin>{run.p_win:.{precision}%}</div>"
             f"<div class=pwinlabel>chance to win, roster {run.roster_id}"
             f" v {run.opponent_roster_id}</div>"
             f"{projected}{margin}{banked}{unseen}</div>"
@@ -1045,8 +1087,8 @@ def render(
 {prompt}
 <footer>
 Read from <code>recommendations</code>, not recomputed &mdash; this is what the engine
-actually said at {html.escape(run.generated_at)}, which recomputing would not reproduce
-(&sect;20) and which the upstream data no longer supports rebuilding (&sect;12).
+actually said at {html.escape(run.generated_at)}.
+<br>Run <code>{html.escape(run.run_id or "legacy")}</code>.
 <br>{provenance}
 <br>{_inputs(run)}.
 <br>No start/sit advice: the model&rsquo;s lineup picks are worse than yours (&sect;16).
