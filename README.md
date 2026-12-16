@@ -10,6 +10,10 @@ Every team change still happens manually in Sleeper.
 Version 1.0 is reserved for proven live
 operation. See [release notes](CHANGELOG.md) and the [version policy](docs/releases.md).
 
+**Current work** · Follow the [Phase 3 validation checklist](docs/phase-3-validation.md)
+for the daily checks, weekly results and Phase 4 decision. The
+[implementation plan](docs/implementation-plan-v2.md) covers all nine phases.
+
 ## Start here
 
 Requires `uv`, Python 3.12, and network access to Sleeper and the NBA feeds.

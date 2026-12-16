@@ -2,6 +2,13 @@
 
 ## Implementation record · 2026-12-15
 
+**Current milestone B · Phase 3 live validation.** The Pi is running
+`v0.4.0` (`0053d4b`). The service restart, schema migration, ledger preservation
+and both served pages were verified on December 15. The first scheduled
+frozen digest is due December 16. Follow the
+[validation checklist and progress log](phase-3-validation.md) and record the
+[Phase 4 decision](phase-3-validation.md#phase-4-handoff) there.
+
 This roadmap follows the [original implementation record](implementation-plan.md).
 Release 0.4.0 combines the first two phases with early research
 tools for later phases. The proposed version numbers below describe milestones.
@@ -10,8 +17,8 @@ Publication, deployment, supervised activation and promotion are separate decisi
 | Phase | Current status | Remaining evidence or work |
 |---|---|---|
 | 1 | Implemented. The headline applies every recommended lock. Individual calls use integer half-wins, paired uncertainty and a points tie-breaker. | Continue monitoring close decisions and expired calls. |
-| 2 | Implemented. Frozen decision inputs, run-ID replay, append-only weekly confirmations and conflict reporting. | Historical dates remain reconstructions. Start collecting complete frozen weeks after deployment. |
-| 3 | Both evaluation tracks and human and JSON reports implemented. A synthetic week exercises all seven mornings. | No complete prospective week yet. Check missing captures, disputed labels and simulated lock conflicts. |
+| 2 | Deployed. Frozen decision inputs, run-ID replay, append-only weekly confirmations and conflict reporting. | Confirm historical scores where verifiable. The first possible full week of frozen runs is week 10. |
+| 3 | Live validation in progress. Both evaluation tracks and human and JSON reports implemented. A synthetic week exercises all seven mornings. | Review the partial week on December 21 and the first possible full week on December 28. Investigate missing captures, disputed labels and simulated lock conflicts. |
 | 4 | Logistic baseline and designation challenger run side by side in research. Optional pre-tip comparison added. | Verify the recovery assumptions, subgroup errors and downstream zeroes on held-out weeks. |
 | 5 | Joint lock enumeration, WAIT with fallback, additional draws for close plans and final-day convolution implemented for research. | Compare on meaningful live disagreements. The simpler WAIT benchmark defers until the last safe check. |
 | 6 | EWMA, direct and revised sources, an independent continuation fit and single-feature trials available. | Compare prospective errors and downstream decisions. Feature trial coefficients are exploratory. |
@@ -444,6 +451,8 @@ A release date alone cannot qualify it.
 | **D — Expand strategy** | 7–8 | Daily rotations and opponent-aware planning |
 | **E — Prove the product** | 9 | Integrated, validated production release |
 
-The highest immediate priority is **Phases 1 and 2**. Each additional week without reliable decision-time records permanently limits future research.
-
-Maintain the existing implementation plan as historical documentation. Record this new roadmap separately in `docs/implementation-plan-v2.md`, with completion status, experimental results, rejected approaches and promotion decisions updated throughout implementation.
+Milestone A shipped in 0.4.0. Continue collecting decision-time records every
+morning during [Milestone B](phase-3-validation.md). Keep the
+[original implementation plan](implementation-plan.md) as historical documentation.
+Update this roadmap when a phase changes, an experiment is rejected or a policy
+is promoted. Record the evidence and the reason for each decision.
