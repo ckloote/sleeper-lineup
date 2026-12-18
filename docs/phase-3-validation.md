@@ -29,16 +29,16 @@ cd /home/ckloote/sleeper-lineup
 
 ### Wednesday, December 16 · 9:15 AM
 
-- [ ] Check today's date, forecast, pass-all comparison, warnings and deadlines.
+- [x] Check today's date, forecast, pass-all comparison, warnings and deadlines.
   Compare **BANKED** with the locks actually made in Sleeper.
-- [ ] Copy the **Run** ID from the page footer or the morning entry in
+- [x] Copy the **Run** ID from the page footer or the morning entry in
   `logs/digest.log`. Keep Wednesday's ID for Thursday. Replace `RUN_ID` below.
 
 ```bash
 uv run --frozen lockin replay --run-id RUN_ID
 ```
 
-- [ ] Look for `Verified frozen replay`. Compare the calls, projected totals and
+- [x] Look for `Verified frozen replay`. Compare the calls, projected totals and
   win probability with the saved digest. A verified abstention reproduces the
   warning but still leaves a gap in the week's usable forecasts.
 
@@ -56,7 +56,7 @@ a missing morning.
 
 ### Thursday, December 17 · 9:15 AM
 
-- [ ] After the new ingest and digest, replay Wednesday's saved ID again.
+- [x] After the new ingest and digest, replay Wednesday's saved ID again.
   Its original forecast, locks and warnings must still match, even after new
   polls or ledger answers. Then check Thursday's run against Thursday's page.
 
