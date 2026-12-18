@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1 — 2026-12-18
+
+- The advice page records a lock already made in Sleeper against an exact
+  game, including when no call was issued. Reporting, corrections and Undo
+  append to the local ledger. The app remains the source of the actual lock.
+- Ambiguous starts show conditional decisions and can be confirmed separately.
+  Final-game scores, lineup assumptions and the risk of benching appear before
+  future targets. Confirmations and ledger updates mark saved forecasts stale.
+- On a verified database copy, December 16–18 reproduced their original
+  hashes. Recovery banked five Week 9 slots at their exact box-score totals
+  and left one starter unresolved. Live reconciliation is pending.
+
 ## 0.4.0 — 2026-12-15
 
 - The digest now forecasts the combined recommended locks and shows passing

@@ -60,6 +60,33 @@ class WeekSlate:
         later = [g.day for g in self.games.get(sleeper_id, []) if g.day > after_day]
         return self.tipoff.get((sleeper_id, min(later))) if later else None
 
+    def final_schedule_problem(self, conn, season, week, player, last_day, cutoff, *, live):
+        if not self.scheduled or any(pid == player for pid, _ in self.warnings + self.unsettled):
+            return "Verify the remaining schedule in Sleeper."
+        opening = calendar.opening_night(conn, season)
+        team = team_of(conn, season, player, cutoff, live=live)
+        if opening is None or team is None:
+            return "The remaining schedule could not be verified."
+        _, sunday = calendar.week_bounds(week, opening)
+        observed = {date_of(g.day) for g in self.games.get(player, []) if g.day <= cutoff}
+        for (scheduled_day,) in conn.execute(
+            """SELECT game_date FROM nba_schedule WHERE season=? AND ? IN(home_team,away_team)
+            AND game_date BETWEEN ? AND ?""",
+            (season, team, date_of(last_day), sunday.isoformat()),
+        ):
+            if scheduled_day not in observed:
+                return (
+                    f"Verify the fixture dated {scheduled_day} before treating the score as final."
+                )
+        if conn.execute(
+            """SELECT 1 FROM box_scores b JOIN game_links g USING(sleeper_game_id)
+            WHERE b.season=? AND b.fantasy_week=? AND b.sleeper_id=? AND b.game_date>=?
+            AND g.state IN ('postponed','unknown','scheduled','in_progress')""",
+            (season, week, player, date_of(last_day)),
+        ).fetchone():
+            return "Verify the postponed or unsettled fixture before treating the score as final."
+        return None
+
 
 def team_of(
     conn: sqlite3.Connection, season: str, sleeper_id: str, known_through: int, *, live: bool

@@ -23,6 +23,7 @@ import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -76,6 +77,18 @@ def _parse_weeks(spec: str | None) -> list[int]:
 
 
 def digest_json(report: digest_mod.Digest, written: int = 0) -> dict:
+    decision_state = None
+    if report.decision_state:
+        decision_state = asdict(report.decision_state)
+        for status, payload in zip(
+            report.decision_state.statuses, decision_state["statuses"], strict=True
+        ):
+            payload["date"] = projections_mod.date_of(status.day) if status.day else None
+            payload["message"] = status.message(actionable=not report.retrospective)
+        decision_state["banked_games"] = {
+            player: projections_mod.date_of(day)
+            for player, day in report.decision_state.banked_games.items()
+        }
     return {
         "as_of": report.as_of,
         "week": report.week,
@@ -121,6 +134,10 @@ def digest_json(report: digest_mod.Digest, written: int = 0) -> dict:
             }
             for c in report.calls
         ],
+        "decision_state": decision_state,
+        "forecast_assumption": (
+            report.decision_state.forecast_assumption if report.decision_state else None
+        ),
         "standing_rules": [
             {
                 "player": r.name,
@@ -1483,9 +1500,9 @@ def explain(
             raise click.ClickException(f"{player!r} matches several: {names}")
         pid = matches[0]
 
-        games = digest_mod.lineup_as_of(ctx, [pid], report.week, report.known_through, live=live)[
-            pid
-        ]
+        games = digest_mod.lineup_as_of(
+            ctx, [pid], report.week, report.known_through, live=live
+        ).get(pid, [])
         dist = core_projections.EWMAProjectionSource(
             ctx.panel, verify_mod.scoring_settings(conn)
         ).project(
@@ -1520,8 +1537,37 @@ def explain(
         click.echo(f"    {when}  {state}")
 
     if pid in report.banked:
-        click.echo(f"\n  LOCKED at {report.banked[pid]:.1f} — nothing left to decide")
+        day = report.decision_state.banked_games.get(pid) if report.decision_state else None
+        game = f" · {projections_mod.date_of(day)} game" if day else ""
+        source = "Recorded in the lock ledger." if report.state_source == "ledger" else ""
+        click.echo(f"\n  BANKED {report.banked[pid]:g}{game}. {source}")
         return
+
+    if report.decision_state:
+        for status in report.decision_state.statuses:
+            if status.sleeper_id != pid:
+                continue
+            if status.kind != "call":
+                click.echo(f"\n  {status.message(actionable=live)}")
+            if status.comparison:
+                c = status.comparison
+                click.echo(
+                    f"  Conditional on verified eligibility · P(win) {c['p_win_lock']:.1%} locking,"
+                    f" {c['p_win_pass']:.1%} passing"
+                )
+            proof = status.evidence
+            click.echo(f"  Start evidence · {proof.state}. {proof.reason}")
+            for label, stamp in (
+                ("Pre-tip poll", proof.pre_tip),
+                ("Settled-game poll", proof.post_game),
+                ("Manager confirmation", proof.confirmation),
+            ):
+                if stamp:
+                    click.echo(f"    {label} {stamp}")
+        if report.decision_state.forecast_assumption:
+            click.echo(f"  {report.decision_state.forecast_assumption}")
+    if report.state_source == "ledger":
+        click.echo("  Banked scores use the lock ledger. Lineup polls check game eligibility.")
 
     click.echo(
         f"\n  distribution for one game, as of today"
@@ -1537,12 +1583,14 @@ def explain(
     for call in calls:
         verdict = "LOCK" if call.lock else "PASS"
         click.echo(
-            f"\n  last night ({projections_mod.date_of(call.day)}): scored {call.score:.1f}"
+            f"\n  {projections_mod.date_of(call.day)} game · scored {call.score:.1f}"
             f"\n    {verdict} — P(win) {call.p_win_lock:.1%} locking,"
             f" {call.p_win_pass:.1%} passing"
             f"\n    {call.explanation}"
             f"\n    Paired SE {call.paired_se:.2%} · lock {call.points_delta:+.1f} expected pts"
         )
+        if call.expires_utc:
+            click.echo(f"    Before {digest_mod.deadline_label(call.expires_utc)}")
         if call.via:
             # Who goes out is read from the lineup the model fielded: re-solving
             # the slots can keep him and bench someone else.
@@ -1560,7 +1608,7 @@ def explain(
 
     rules = [r for r in report.rules if r.sleeper_id == pid]
     if rules:
-        click.echo("\n  standing rules")
+        click.echo("\n  Upcoming games only · assumes no intervening locks")
         for rule in rules:
             chance = (
                 "" if np.isnan(rule.p_clear) else f", he meets it {rule.p_clear:.0%} of the time"

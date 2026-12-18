@@ -154,7 +154,8 @@ correction notes on the Pi. Use `logs/` for private working files.
 | Review | Observed result | Open issue or next action |
 |---|---|---|
 | Dec 15 deployment | Service and schema verified. Zero frozen runs so far. | Verify first capture Dec 16. |
-| Dec 16–17 replay | Pending | Check both days and Wednesday's repeat. |
+| Dec 16–17 replay | Original saved hashes reproduced under 0.4.1 on a database copy. | Compare subsequent live runs during Phase 3. |
+| Dec 18 live advice | Three lock decisions were suppressed by ambiguous starts. A final score was included without guidance. Three actual locks lacked matching calls. | [0.4.1 draft](0.4.1-plan.md) covers recovery and regression checks. Replays for Dec 16–18 verified on a copy under 0.4.1. Three trial lock reports recovered five banked slots at their exact box-score total and left one starter unresolved. Live reconciliation pending. |
 | Dec 18 history | Pending | Record sample size and unresolved week numbers. |
 | Dec 21 week 9 | Pending | Record reproduced mornings, failures and unexpected gaps. |
 | Dec 28 week 10 | Pending | Record eligible weeks, missing inputs, conflicts and decision. |

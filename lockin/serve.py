@@ -45,7 +45,7 @@ import html
 import json
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -54,7 +54,8 @@ from lockin import advice as advice_mod
 from lockin import clock, results
 from lockin import dashboard as dashboard_mod
 from lockin import ledger as ledger_mod
-from lockin.store.db import connect, connect_readonly
+from lockin.decision_state import table_exists
+from lockin.store.db import connect, connect_readonly, now_iso
 
 PORT = 8080
 
@@ -97,7 +98,39 @@ def _advice_page(src: Sources) -> str:
     conn = connect_readonly(src.advice_db)
     try:
         report = advice_mod.latest_run(conn, src.roster_id)
-        page = advice_mod.render(report, interactive=True)
+        today = src.today()
+        week = ledger_mod.current_week(conn, src.season, today)
+        live_page = report is not None and not report.retrospective and week == report.week
+        options = (
+            ledger_mod.reportable_games(conn, src.season, src.roster_id, week, today, now_iso())
+            if live_page
+            else ()
+        )
+        if live_page and report.decision_state and not report.outdated:
+            state = report.decision_state
+            after = conn.execute(
+                """SELECT MAX(observed_at) FROM weekly_matchup_teams
+                WHERE week=? AND roster_id=? AND poll_complete=1 AND observed_at>=?""",
+                (week, src.roster_id, state.read_at),
+            ).fetchone()[0]
+            if after:
+                starters = {
+                    p
+                    for (p,) in conn.execute(
+                        """SELECT sleeper_id FROM weekly_matchups
+                        WHERE week=? AND roster_id=? AND observed_at=? AND is_starter=1""",
+                        (week, src.roster_id, after),
+                    )
+                }
+                if any(status.sleeper_id not in starters for status in state.statuses):
+                    report = replace(report, outdated=True)
+        page = advice_mod.render(
+            report,
+            interactive=live_page,
+            today=today,
+            report_options=options,
+            confirm_starts=table_exists(conn, "start_confirmations"),
+        )
         if report and not report.retrospective:
             page += results.forms(conn, src.season, src.roster_id, src.today())
             if not report.outdated and report.as_of == src.today():
@@ -212,6 +245,57 @@ def record_result(src, body):
         raise Refused(400, "invalid result or week") from exc
 
 
+def record_game_report(src: Sources, body: bytes) -> None:
+    try:
+        form = parse_qs(body.decode("ascii"), keep_blank_values=True, strict_parsing=True)
+        if set(form) != {"week", "sleeper_id", "game_day", "receipt", "decision", "confirm"}:
+            raise ValueError
+        if any(len(v) != 1 for v in form.values()):
+            raise ValueError
+        fields = {k: v[0] for k, v in form.items()}
+        action = fields["decision"]
+        if (
+            fields["confirm"] != "1"
+            or action not in ("LOCK", "CORRECT", "UNDO", "STARTED", "BENCHED")
+            or not fields["week"].isascii()
+            or not fields["week"].isdigit()
+            or not fields["game_day"].isascii()
+            or not fields["game_day"].isdigit()
+            or not 0 < len(fields["sleeper_id"]) <= 64
+            or len(fields["receipt"]) != 24
+        ):
+            raise ValueError
+        week, day = int(fields["week"]), int(fields["game_day"])
+        if not (1 <= week <= 25 and 1 <= day <= 3652059):
+            raise ValueError
+    except ValueError as exc:
+        raise Refused(400, "expected one confirmed game and a valid operation") from exc
+    conn = connect(src.advice_db, create=False)
+    try:
+        if not ledger_mod.has_table(conn) or (
+            action in ("STARTED", "BENCHED") and not table_exists(conn, "start_confirmations")
+        ):
+            raise Refused(503, "run lockin digest once to apply the schema")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ledger_mod.record_report(
+                conn,
+                src.season,
+                src.roster_id,
+                week,
+                src.today(),
+                fields["sleeper_id"],
+                day,
+                fields["receipt"],
+                action,
+                before=now_iso(),
+            )
+    except ledger_mod.NotACall as exc:
+        raise Refused(400, str(exc)) from None
+    finally:
+        conn.close()
+
+
 def record_answer(src: Sources, answer: dict[str, str]) -> None:
     """Append one answer, if the database says it answers an open call."""
     conn = connect(src.advice_db, create=False)
@@ -220,27 +304,45 @@ def record_answer(src: Sources, answer: dict[str, str]) -> None:
             # Creating it here would make this a server that creates tables.
             raise Refused(503, "no lock_ledger table yet; run `lockin digest` once")
         try:
-            week = ledger_mod.open_call(
-                conn,
-                src.roster_id,
-                answer["run_id"],
-                answer["sleeper_id"],
-                int(answer["game_day"]),
-                season=src.season,
-                today=src.today(),
-            )
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pid, day, action = answer["sleeper_id"], int(answer["game_day"]), answer["decision"]
+                week = ledger_mod.open_call(
+                    conn,
+                    src.roster_id,
+                    answer["run_id"],
+                    pid,
+                    day,
+                    season=src.season,
+                    today=src.today(),
+                )
+                standing = ledger_mod.answers(conn, week, src.roster_id)
+                locked = [
+                    a
+                    for (p, _), a in standing.items()
+                    if p == pid and a.decision == ledger_mod.LOCK
+                ]
+                for previous in locked:
+                    if previous.game_day == day and previous.run_id is None:
+                        raise ledger_mod.NotACall(
+                            "Use the weekly record to correct the reported lock."
+                        )
+                    if action == ledger_mod.LOCK and previous.game_day != day:
+                        raise ledger_mod.NotACall(
+                            "Correct the existing lock before recording a different game."
+                        )
+                ledger_mod.record(
+                    conn,
+                    week=week,
+                    roster_id=src.roster_id,
+                    sleeper_id=pid,
+                    game_day=day,
+                    decision=action,
+                    run_id=answer["run_id"],
+                    source="page",
+                )
         except ledger_mod.NotACall as exc:
             raise Refused(400, str(exc)) from None
-        ledger_mod.record(
-            conn,
-            week=week,
-            roster_id=src.roster_id,
-            sleeper_id=answer["sleeper_id"],
-            game_day=int(answer["game_day"]),
-            decision=answer["decision"],
-            run_id=answer["run_id"],
-            source="page",
-        )
     finally:
         conn.close()
 
@@ -290,14 +392,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         route = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if route not in (advice_mod.LEDGER_ROUTE, "/result"):
+        if route not in (advice_mod.LEDGER_ROUTE, advice_mod.GAME_REPORT_ROUTE, "/result"):
             self._respond(404, NOT_FOUND)
             return
         try:
             self._answer(route)
         except Refused as exc:
             self.log_error("ledger refused (%d): %s", exc.status, exc)
-            self._respond(exc.status, f"<!doctype html><meta charset=utf-8><p>Not recorded: {exc}")
+            self._respond(
+                exc.status,
+                f"<!doctype html><meta charset=utf-8><p>Not recorded: {html.escape(str(exc))}",
+            )
             return
         except Exception as exc:  # noqa: BLE001
             self.log_error("%s recording an answer: %s", type(exc).__name__, exc)
@@ -324,6 +429,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if route == "/result":
             record_result(self.sources, body)
+        elif route == advice_mod.GAME_REPORT_ROUTE:
+            record_game_report(self.sources, body)
         else:
             record_answer(self.sources, parse_answer(body))
 

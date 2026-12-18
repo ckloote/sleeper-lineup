@@ -472,3 +472,282 @@ def test_a_poll_silent_about_a_player_who_has_only_sat_is_not_a_mystery(tmp_path
     silence(w.a)
     report = w.digest()
     assert report.abstained and "lock state unclear" in report.note
+
+
+def decision_poll(conn, player, stamp, *, starter, slot, score):
+    conn.execute(
+        """INSERT OR IGNORE INTO weekly_matchup_teams
+        (week,roster_id,matchup_id,poll_complete,observed_at) VALUES(2,1,1,1,?)""",
+        (stamp,),
+    )
+    conn.execute(
+        """INSERT INTO weekly_matchups
+        (week,roster_id,matchup_id,sleeper_id,counted_points,is_starter,slot,observed_at)
+        VALUES(2,1,1,?,?,?,?,?)""",
+        (player, score, starter, slot, stamp),
+    )
+
+
+def test_ambiguous_start_confirmation_and_late_report(week):
+    from lockin import ledger
+    from lockin.cli import digest_json
+    from lockin.store import frozen
+
+    monday = MON.toordinal()
+    morning = datetime(2026, 10, 28, 13, tzinfo=UTC)
+    score = week.score(week.a, 0)
+    with connect(week.cfg) as conn:
+        decision_poll(conn, week.a, "2026-10-26T16:00:00+00:00", starter=False, slot="BN", score=0)
+    before = week.digest(ledger=True)
+    status = next(s for s in before.decision_state.statuses if s.sleeper_id == week.a)
+    assert status.evidence.state == "ambiguous" and status.comparison
+    assert week.a not in {c.sleeper_id for c in before.calls}
+    assert "CHECK IN SLEEPER" in digest_mod.render(before, compact=True)
+    assert "CHECK IN SLEEPER" in status.message(morning)
+    assert digest_json(before)["decision_state"]["statuses"]
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, before, now=morning)
+        assert frozen.replay(conn, before.run_id).decision_state == before.decision_state
+        games = ledger.reportable_games(conn, "2026", 1, 2, WED.isoformat(), morning.isoformat())
+        option = next(g for g in games if g.sleeper_id == week.a and g.day == monday)
+        assert option.can_confirm and option.score == score
+        stamp = (morning + timedelta(minutes=1)).isoformat()
+        ledger.record_report(
+            conn,
+            "2026",
+            1,
+            2,
+            WED.isoformat(),
+            week.a,
+            monday,
+            option.receipt,
+            "STARTED",
+            before=stamp,
+        )
+        assert not ledger.answers(conn, 2, 1)
+        saved = advice.latest_run(conn, 1)
+        assert saved.outdated
+        page = advice.render(
+            saved,
+            today=WED.isoformat(),
+            now=morning,
+            interactive=True,
+            report_options=games,
+            confirm_starts=True,
+        )
+        assert "Started before tip" in page and "Recorded locked" in page
+        assert "/game-report" not in advice.render(saved)
+    after = week.digest(ledger=True, now=(morning + timedelta(minutes=2)).isoformat())
+    assert week.a in {c.sleeper_id for c in after.calls} and week.a not in after.banked
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, after, now=morning + timedelta(minutes=2))
+        assert frozen.replay(conn, after.run_id).decision_state == after.decision_state
+        late = "2026-10-29T23:45:00+00:00"
+        option = next(
+            g
+            for g in ledger.reportable_games(conn, "2026", 1, 2, THU.isoformat(), late)
+            if g.sleeper_id == week.a and g.day == monday
+        )
+        assert not option.can_confirm
+        for roster, game_day, receipt, today, action in (
+            (2, monday, option.receipt, THU.isoformat(), "LOCK"),
+            (1, monday - 2, option.receipt, THU.isoformat(), "LOCK"),
+            (1, monday, "forged", THU.isoformat(), "LOCK"),
+            (1, monday, option.receipt, "2026-11-02", "LOCK"),
+            (1, monday, option.receipt, THU.isoformat(), "STARTED"),
+        ):
+            with pytest.raises(ledger.NotACall):
+                ledger.record_report(
+                    conn, "2026", roster, 2, today, week.a, game_day, receipt, action, before=late
+                )
+        for _ in range(2):
+            ledger.record_report(
+                conn,
+                "2026",
+                1,
+                2,
+                THU.isoformat(),
+                week.a,
+                monday,
+                option.receipt,
+                "LOCK",
+                before=late,
+            )
+        entries = conn.execute(
+            "SELECT decision,source,run_id,recorded_at FROM lock_ledger"
+        ).fetchall()
+        assert [tuple(row) for row in entries] == [("LOCK", "reported", None, late)]
+        entry = ledger.answers(conn, 2, 1)[(week.a, monday)]
+        ledger.record_report(
+            conn,
+            "2026",
+            1,
+            2,
+            THU.isoformat(),
+            week.a,
+            monday,
+            ledger.token(2, 1, entry.entry_id),
+            "UNDO",
+            before=late,
+        )
+        assert not ledger.answers(conn, 2, 1)
+
+
+def test_starting_slot_swap_and_later_benching(week):
+    monday = MON.toordinal()
+    game = Game(0, monday, True, week.score(week.a, 0))
+    with connect(week.cfg) as conn:
+        decision_poll(conn, week.a, "2026-10-26T16:00:00+00:00", starter=True, slot="G", score=0)
+        proof = digest_mod.lock_eligible(conn, 2, 1, week.a, game, "2026-10-28T13:00:00+00:00")
+        assert proof.state == "eligible" and proof.pre_tip and proof.post_game
+        decision_poll(conn, week.a, "2026-10-28T15:00:00+00:00", starter=False, slot="BN", score=0)
+        proof = digest_mod.lock_eligible(conn, 2, 1, week.a, game, "2026-10-28T16:00:00+00:00")
+        assert proof.state == "ineligible" and "15:00" in proof.reason
+
+
+@pytest.mark.parametrize("case", ["score", "zero", "dnp", "postponed"])
+def test_last_game_shows_the_score_at_risk(week, case):
+    from lockin.cli import digest_json
+    from lockin.core.scoring import COMPONENT_ORDER
+
+    pid = week.d
+    earlier, later = week.games[pid]
+    with connect(week.cfg) as conn:
+        conn.execute("DELETE FROM nba_schedule WHERE nba_game_id=?", (later.nba_game_id,))
+        if case in ("zero", "dnp"):
+            components = ", ".join(f"{column}=0" for column in COMPONENT_ORDER)
+            conn.execute(
+                f"UPDATE box_scores SET {components}, played=?"
+                " WHERE sleeper_id=? AND sleeper_game_id=?",
+                (case == "zero", pid, earlier.sleeper_game_id),
+            )
+            conn.execute(
+                "UPDATE weekly_matchups SET counted_points=0"
+                " WHERE week=2 AND roster_id=1 AND sleeper_id=?",
+                (pid,),
+            )
+            decision_poll(
+                conn, pid, "2026-10-27T16:00:00+00:00", starter=True, slot="UTIL", score=0
+            )
+        if case == "postponed":
+            conn.execute(
+                """INSERT INTO game_links (sleeper_game_id, game_date, team_a, team_b, state)
+                VALUES (?,?,?,?, 'postponed')""",
+                (later.sleeper_game_id, WED.isoformat(), later.home, later.away),
+            )
+            conn.execute(
+                """INSERT INTO box_scores
+                (sleeper_game_id,sleeper_id,season,season_type,fantasy_week,game_date,
+                 played,raw_stats,ingested_at) VALUES (?,?,'2026','regular',2,?,0,'{}','t')""",
+                (later.sleeper_game_id, pid, WED.isoformat()),
+            )
+    report = week.digest(ledger=True)
+    status = next(s for s in report.decision_state.statuses if s.sleeper_id == pid)
+    phrase = {
+        "zero": "KEEP 0",
+        "dnp": "FINAL DNP",
+        "score": "Benching him risks",
+        "postponed": "postponed",
+    }[case]
+    assert phrase in status.message()
+    assert phrase in digest_mod.render(report, compact=True).replace("\n  ", " ")
+    assert any(s["sleeper_id"] == pid for s in digest_json(report)["decision_state"]["statuses"])
+    assert not any(c.sleeper_id == pid for c in report.calls)
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, report)
+        page = advice.render(advice.latest_run(conn, 1), today=WED.isoformat())
+        assert phrase in page
+
+
+def test_report_correction_replaces_only_the_selected_game(week):
+    from lockin import ledger
+
+    now = "2026-10-30T13:01:00+00:00"
+    week.season.play_through(THU)
+    ingest(week.season, week.cfg, weeks=[1, 2])
+    with connect(week.cfg) as conn:
+        ledger.record(
+            conn,
+            week=2,
+            roster_id=1,
+            sleeper_id=week.a,
+            game_day=MON.toordinal(),
+            decision=ledger.PASS,
+            source="cli",
+            recorded_at="2026-10-28T13:01:00+00:00",
+        )
+
+        def option(on):
+            return next(
+                g
+                for g in ledger.reportable_games(conn, "2026", 1, 2, FRI.isoformat(), now)
+                if g.sleeper_id == week.a and g.day == on.toordinal()
+            )
+
+        first, second = option(MON), option(THU)
+        ledger.record_report(
+            conn,
+            "2026",
+            1,
+            2,
+            FRI.isoformat(),
+            week.a,
+            second.day,
+            second.receipt,
+            "LOCK",
+            before=now,
+        )
+        with pytest.raises(ledger.NotACall, match="changed"):
+            ledger.record_report(
+                conn,
+                "2026",
+                1,
+                2,
+                FRI.isoformat(),
+                week.a,
+                first.day,
+                first.receipt,
+                "LOCK",
+                before=now,
+            )
+        first = option(MON)
+        with pytest.raises(ledger.NotACall, match="Explicitly correct"):
+            ledger.record_report(
+                conn,
+                "2026",
+                1,
+                2,
+                FRI.isoformat(),
+                week.a,
+                first.day,
+                first.receipt,
+                "LOCK",
+                before=now,
+            )
+        ledger.record_report(
+            conn,
+            "2026",
+            1,
+            2,
+            FRI.isoformat(),
+            week.a,
+            first.day,
+            first.receipt,
+            "CORRECT",
+            before=now,
+        )
+        state = ledger.state(
+            conn,
+            2,
+            1,
+            {
+                week.a: [
+                    Game(0, first.day, True, first.score),
+                    Game(1, second.day, True, second.score),
+                ]
+            },
+            THU.toordinal(),
+            before=None,
+        )
+        assert state.banked == {week.a: first.score} and not state.problems
+        assert [(k[1], v.decision) for k, v in state.answers.items()] == [(first.day, "LOCK")]

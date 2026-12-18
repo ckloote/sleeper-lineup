@@ -9,6 +9,10 @@ frozen digest is due December 16. Follow the
 [validation checklist and progress log](phase-3-validation.md) and record the
 [Phase 4 decision](phase-3-validation.md#phase-4-handoff) there.
 
+**December 18 follow-up.** The [0.4.1 draft](0.4.1-plan.md) covers ambiguous
+starts, final-game guidance, recording locks without an issued call and
+separating future thresholds from current decisions. Production remains on 0.4.0.
+
 This roadmap follows the [original implementation record](implementation-plan.md).
 Release 0.4.0 combines the first two phases with early research
 tools for later phases. The proposed version numbers below describe milestones.
