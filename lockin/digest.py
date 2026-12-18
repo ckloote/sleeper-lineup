@@ -24,7 +24,7 @@ import sqlite3
 import textwrap
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 
 import numpy as np
@@ -46,6 +46,7 @@ from lockin.core.projections import (
     SeasonPanel,
 )
 from lockin.core.winprob import win_probability
+from lockin.decision_state import DecisionState, Evidence, Status, eligibility
 from lockin.projections import NoGamesYet, date_of, day_index, load_panel, observed_scores
 from lockin.rollout import (
     Bench,
@@ -235,6 +236,8 @@ class Digest:
     """Why the shadow failed. A failed shadow never stops the digest."""
     candidates: tuple[str, ...] = ()
     """The bench regulars a bench-aware run could field. Empty otherwise."""
+
+    decision_state: DecisionState | None = None
 
     @property
     def as_of_day(self) -> int:
@@ -563,10 +566,10 @@ def slate_in_progress(as_of: str, now: datetime | None) -> str | None:
     return None
 
 
-def model_id(ctx: DigestContext, *, bench_aware: bool = False) -> str:
+def model_id(ctx: DigestContext, *, bench_aware: bool = False, version: str = __version__) -> str:
     params = hashlib.sha1(repr(ctx.source.params).encode()).hexdigest()[:10]
     suffix = "; bench-aware" if bench_aware else ""
-    return f"lockin {__version__}; projection params {params}{suffix}"
+    return f"lockin {version}; projection params {params}{suffix}"
 
 
 UNAVAILABLE = frozenset({"out", "ir", "suspended", "sus"})
@@ -818,6 +821,7 @@ def morning(
     bench_aware: bool = False,
     shadow: bool = False,
     ledger: bool = False,
+    engine_version: str = __version__,
 ) -> Digest:
     """The digest the cron runs: load, then build — or abstain before any game.
 
@@ -848,6 +852,7 @@ def morning(
             now=now,
             bench_aware=bench_aware,
             ledger=ledger,
+            engine_version=engine_version,
         )
         return report
 
@@ -857,7 +862,15 @@ def morning(
         ctx = load_context(conn, season, params=params)
     except NoGamesYet as exc:
         return decline(f"insufficient history: {exc}")
-    args = dict(n_sims=n_sims, n_paths=n_sims, locked=locked, live=live, now=now, ledger=ledger)
+    args = dict(
+        n_sims=n_sims,
+        n_paths=n_sims,
+        locked=locked,
+        live=live,
+        now=now,
+        ledger=ledger,
+        engine_version=engine_version,
+    )
     digest = build(ctx, roster_id, as_of, bench_aware=bench_aware, freeze=True, **args)
     if digest.note:
         digest.retrospective = not live
@@ -879,7 +892,11 @@ def morning(
     return digest
 
 
-def lock_eligible(conn, week, roster_id, pid, game, before):
+def lock_eligible(conn, week, roster_id, pid, game, before) -> Evidence:
+    return eligibility(conn, week, roster_id, pid, game.day, game.score, before)
+
+
+def _legacy_lock_eligible(conn, week, roster_id, pid, game, before):
     """Require a complete post-game reading matching this start.
 
     If there was a pre-tip poll, a benching or acquisition across the
@@ -930,6 +947,7 @@ def build(
     now: datetime | None = None,
     bench_aware: bool = False,
     ledger: bool = False,
+    engine_version: str = __version__,
 ) -> Digest:
     """Assemble the digest for the morning of ``as_of``.
 
@@ -960,6 +978,7 @@ def build(
     overrides it. An earlier LOCK call with no answer is taken as not locked and
     is marked, as the poll path marks every repeat.
     """
+    legacy = engine_version == "0.4.0"
     supplied = locked
     conn = ctx.conn
     if live and now is None:
@@ -1028,7 +1047,7 @@ def build(
         names=names,
         n_sims=n_sims,
         seed=seed,
-        model=model_id(ctx, bench_aware=bench_aware),
+        model=model_id(ctx, bench_aware=bench_aware, version=engine_version),
         retrospective=not live,
     )
     if evidence is not None:
@@ -1226,47 +1245,144 @@ def build(
             answered,
             runs.earlier_lock_cutoffs(conn, roster_id, week, as_of, before),
         )
-    for sleeper_id, games in mine.items():
+    if not legacy:
+        banked_games = {}
+        for (pid, game_day), answer in answered.items():
+            if pid in locked and game_day <= known_through and answer.decision == ledger_mod.LOCK:
+                banked_games[pid] = max(game_day, banked_games.get(pid, game_day))
+        digest.decision_state = DecisionState([], banked_games, before)
+    statuses = digest.decision_state.statuses if digest.decision_state else []
+    candidates = []
+    mine = dict(mine)
+    for sleeper_id in mine if legacy else starters:
         if sleeper_id in locked:
             continue
+        games = mine.get(sleeper_id, [])
         seen = [g for g in games if g.day <= known_through]
         ahead = [g for g in games if g.day > known_through]
-        if not seen or not ahead or not seen[-1].played:
-            # Nothing played yet, nothing left to ride for, or his latest game
-            # was a DNP — which closed the earlier window at its tip and left
-            # nothing to bank.
+        name = names.get(sleeper_id, sleeper_id)
+        game = seen[-1] if seen else None
+        if not game or not ahead or not game.played:
+            if legacy:
+                continue
+            schedule_problem = (
+                mine_slate.final_schedule_problem(
+                    conn,
+                    ctx.season,
+                    week,
+                    sleeper_id,
+                    game.day if game else known_through,
+                    known_through,
+                    live=live,
+                )
+                if not ahead
+                else None
+            )
+            if schedule_problem:
+                statuses.append(
+                    Status(
+                        sleeper_id,
+                        name,
+                        "check",
+                        game.day if game else None,
+                        game.score if game else None,
+                        Evidence("unresolved", schedule_problem),
+                    )
+                )
+            elif game and not ahead:
+                proof = (
+                    lock_eligible(conn, week, roster_id, sleeper_id, game, before)
+                    if game.played
+                    else Evidence("ineligible", "Player did not play.")
+                )
+                if live and game.played and proof.state == "ineligible":
+                    # Keep the actual box score in the status. The credited
+                    # score on the existing fixed lineup is zero.
+                    mine[sleeper_id] = [
+                        replace(g, played=False, score=0.0) if g == game else g for g in games
+                    ]
+                statuses.append(
+                    Status(
+                        sleeper_id,
+                        name,
+                        "final" if game.played else "dnp",
+                        game.day,
+                        game.score,
+                        proof,
+                    )
+                )
+            else:
+                reason = (
+                    f"Next game {date_of(ahead[0].day)}."
+                    if ahead
+                    else "No completed or upcoming games in the schedule."
+                )
+                if game:
+                    reason = f"DNP on {date_of(game.day)}. {reason}"
+                statuses.append(
+                    Status(sleeper_id, name, "pending", None, None, Evidence("pending", reason))
+                )
             continue
-        game = seen[-1]
-        expires = mine_slate.tipoff.get((sleeper_id, ahead[0].day))
+        candidates.append((sleeper_id, name, game, ahead[0].day))
+
+    for sleeper_id, name, game, next_day in candidates:
+        expires = mine_slate.tipoff.get((sleeper_id, next_day))
         deadline = clock.aware_utc(expires)
+        proof = (
+            lock_eligible(conn, week, roster_id, sleeper_id, game, before)
+            if live and not legacy
+            else None
+        )
         if live and deadline is None:
             digest.warnings.append(
                 Warning(
                     sleeper_id,
-                    names.get(sleeper_id, sleeper_id),
+                    name,
                     "unknown deadline",
                     "call suppressed: next tipoff is missing or is not a timezone-aware timestamp",
                     "tipoff unknown; no call",
                 )
             )
+            if proof:
+                detail = Evidence(
+                    proof.state,
+                    f"Next tipoff is unknown. {proof.reason}",
+                    proof.pre_tip,
+                    proof.post_game,
+                    proof.confirmation,
+                )
+                statuses.append(Status(sleeper_id, name, "check", game.day, game.score, detail))
             continue
         if (
             deadline is not None
             and (now is not None or live)
             and deadline <= (now or datetime.now(UTC))
         ):
-            continue  # he has tipped again: the window is shut
-        if live and not lock_eligible(conn, week, roster_id, sleeper_id, game, before):
+            if proof:
+                statuses.append(
+                    Status(sleeper_id, name, "closed", game.day, game.score, proof, expires)
+                )
+            continue
+        if live and (
+            (legacy and not _legacy_lock_eligible(conn, week, roster_id, sleeper_id, game, before))
+            or (proof and proof.state != "eligible")
+        ):
             digest.warnings.append(
                 Warning(
                     sleeper_id,
-                    names.get(sleeper_id, sleeper_id),
+                    name,
                     "unknown lock eligibility",
-                    "Start unverified. Check Sleeper before locking.",
+                    "Start unverified. Check Sleeper before locking." if legacy else proof.reason,
                     "unverified · skip",
                 )
             )
-            continue
+            if not proof:
+                continue
+            if proof.state != "ambiguous":
+                statuses.append(
+                    Status(sleeper_id, name, "check", game.day, game.score, proof, expires)
+                )
+                continue
         via: list[str] = []
         plans: list[Branches] = []
         call, break_even = decision_for(
@@ -1285,25 +1401,51 @@ def build(
             brought_in=via,
             plans=plans,
         )
-        digest.calls.append(
-            LockCall(
-                sleeper_id=sleeper_id,
-                name=names.get(sleeper_id, sleeper_id),
-                day=game.day,
-                score=game.score,
-                lock=call.lock,
-                p_win_lock=call.p_win_lock,
-                p_win_pass=call.p_win_pass,
-                break_even=float("inf") if call.close else break_even,
-                close=call.close,
-                paired_se=call.paired_se,
-                points_delta=call.points_delta,
-                expires_utc=expires,
-                said_lock_on=said_lock.get((sleeper_id, game.day)),
-                via=tuple(via),
-                **pass_lineup(plans, bench),
-            )
+        call = LockCall(
+            sleeper_id=sleeper_id,
+            name=names.get(sleeper_id, sleeper_id),
+            day=game.day,
+            score=game.score,
+            lock=call.lock,
+            p_win_lock=call.p_win_lock,
+            p_win_pass=call.p_win_pass,
+            break_even=float("inf") if call.close else break_even,
+            close=call.close,
+            paired_se=call.paired_se,
+            points_delta=call.points_delta,
+            expires_utc=expires,
+            said_lock_on=said_lock.get((sleeper_id, game.day)),
+            via=tuple(via),
+            **pass_lineup(plans, bench),
         )
+        if proof:
+            comparison = None
+            if proof.state == "ambiguous":
+                comparison = dict(
+                    action="LOCK" if call.lock else "PASS",
+                    explanation=call.explanation,
+                    break_even=call.break_even if np.isfinite(call.break_even) else None,
+                    p_win_lock=call.p_win_lock,
+                    p_win_pass=call.p_win_pass,
+                    close=call.close,
+                    paired_se=call.paired_se,
+                    points_delta=call.points_delta,
+                )
+            statuses.append(
+                Status(
+                    sleeper_id,
+                    name,
+                    "check" if comparison else "call",
+                    game.day,
+                    game.score,
+                    proof,
+                    expires,
+                    comparison,
+                )
+            )
+            if comparison:
+                continue
+        digest.calls.append(call)
     digest.calls.sort(key=lambda c: -c.score)
 
     # -- 2. standing rules, tonight and the nights after -------------------
@@ -1325,6 +1467,10 @@ def build(
             bench=bench,
         )
         for sleeper_id, threshold in rules.items():
+            if not legacy and live:
+                tip = clock.aware_utc(mine_slate.tipoff.get((sleeper_id, night)))
+                if tip is None or tip <= now:
+                    continue
             if not np.isfinite(threshold):
                 continue  # passing already wins every simulation: no score to name
             digest.rules.append(
@@ -1441,6 +1587,7 @@ def build(
             now=now,
             bench_aware=bench_aware,
             ledger=ledger,
+            engine_version=engine_version,
         )
     return digest
 
@@ -1474,7 +1621,7 @@ def deadline_day(tipoff_utc: str | None) -> str | None:
 def deadline_label(tipoff_utc: str) -> str:
     """ "THU 7:30PM" — in the schedule's timezone, which is the one on the TV."""
     local = datetime.fromisoformat(tipoff_utc.replace("Z", "+00:00")).astimezone(clock.zone())
-    return f"{local.strftime('%a').upper()} {local.strftime('%I:%M%p').lstrip('0')}"
+    return local.strftime("%a %-d %b at %-I:%M %p %Z")
 
 
 def names_of(digest: Digest, sleeper_id: str) -> str:
@@ -1505,6 +1652,8 @@ def render(digest: Digest, *, compact: bool = False) -> str:
 
     if digest.p_win_pass_all is not None:
         out.append(f"Recommended plan · pass all {digest.p_win_pass_all:.1%}")
+    if digest.decision_state and digest.decision_state.forecast_assumption:
+        out.extend(textwrap.wrap(digest.decision_state.forecast_assumption, WIDTH))
     if digest.p_win == 0:
         out.append("No simulated wins or ties.")
         out.append("Elimination is unproven.")
@@ -1523,13 +1672,17 @@ def render(digest: Digest, *, compact: bool = False) -> str:
             out.append("Historical advice; unavailable live")
         else:
             first = min(c.expires_utc for c in calls if c.expires_utc)
-            out.append(f"\nBEFORE {deadline_label(first)} TIP — lock or pass")
+            local = clock.utc(first).astimezone(clock.zone())
+            out.append(f"\nBEFORE {local.strftime('%a %-I:%M%p').upper()} TIP — lock or pass")
         for call in calls:
-            verb = "LOCK" if call.lock else "pass"
+            verb = "LOCK" if call.lock else "PASS"
             need = (
                 "ride" if not np.isfinite(call.break_even) else f"score {call.break_even:g} or more"
             )
             out.append(f"  {verb}  {_short(call.name, 18):<18}{call.score:>6.1f}")
+            out.append(f"        {date_of(call.day)} game")
+            if call.expires_utc:
+                out.append(f"        Before {deadline_label(call.expires_utc)}")
             if call.close:
                 out.append("        Close · win edge unresolved")
                 out.append(
@@ -1538,7 +1691,7 @@ def render(digest: Digest, *, compact: bool = False) -> str:
                     else "        Points tied · stay flexible"
                 )
             else:
-                out.append(f"        {need}")
+                out.append(f"        Break-even {need}" if need != "ride" else "        Ride")
             if call.via:
                 # The two modeled lineups, as they are: the pass lineup to field,
                 # and who of it the lock lineup leaves out. Never "locking rules
@@ -1555,6 +1708,33 @@ def render(digest: Digest, *, compact: bool = False) -> str:
                 else:
                     out.append(f"        {said} said LOCK; ignore if you locked")
 
+    if digest.decision_state:
+        for kind, heading in (
+            ({"check", "closed"}, "CHECK IN SLEEPER"),
+            ({"final", "dnp"}, "FINAL SCORES"),
+            ({"pending"}, "OTHER STARTERS"),
+        ):
+            statuses = [s for s in digest.decision_state.statuses if s.kind in kind]
+            if statuses:
+                out.append(f"\n{heading}")
+                for status in statuses:
+                    message = status.message(actionable=not digest.retrospective)
+                    out.extend(
+                        textwrap.wrap(
+                            f"{status.name} · {message}",
+                            WIDTH,
+                            subsequent_indent="  ",
+                        )
+                    )
+    if digest.banked or not compact:
+        out.append(f"\nBANKED {banked:.1f} across {len(digest.banked)} of 6")
+        if digest.decision_state:
+            for player, game_day in digest.decision_state.banked_games.items():
+                out.append(
+                    f"  {_short(names_of(digest, player), 22)}"
+                    f" {digest.banked[player]:g} · {date_of(game_day)}"
+                )
+
     by_night: dict[int, list[StandingRule]] = defaultdict(list)
     for rule in digest.rules:
         by_night[rule.night].append(rule)
@@ -1562,12 +1742,22 @@ def render(digest: Digest, *, compact: bool = False) -> str:
         label = datetime.fromordinal(night).strftime("%a %-d")
         when = "TONIGHT" if night == digest.as_of_day else f"{label.upper()}"
         idle = by_night[night][0].idle_nights
-        suffix = f"  (assumes {idle} idle)" if idle else ""
-        out.append(f"\n{when} — lock{suffix}")
+        suffix = f" ({idle} idle)" if idle else ""
+        out.append(f"\n{when} — UPCOMING GAME ONLY{suffix}")
         for rule in sorted(by_night[night], key=lambda r: -r.threshold):
             chance = "" if np.isnan(rule.p_clear) else f"  {rule.p_clear:.0%}"
             out.append(f"  {_short(rule.name, 20)}{chance}")
-            out.append(f"    score {rule.threshold:g} or more")
+            out.append(f"    Lock at score {rule.threshold:g} or more")
+            if any(c.sleeper_id == rule.sleeper_id and c.lock for c in digest.calls) or (
+                digest.decision_state
+                and any(
+                    status.sleeper_id == rule.sleeper_id
+                    and status.comparison
+                    and status.comparison["action"] == "LOCK"
+                    for status in digest.decision_state.statuses
+                )
+            ):
+                out.append("    If you leave the current game unlocked")
 
     if digest.warnings:
         out.append("\nWATCH")
@@ -1580,7 +1770,6 @@ def render(digest: Digest, *, compact: bool = False) -> str:
 
     if not compact:
         out.append(
-            f"\nBANKED {banked:.1f} across {len(digest.banked)} of 6"
             f"\nPROJECTED {digest.my_total:.0f} v {digest.opponent_total:.0f}"
             f"\nmargin p10/p50/p90"
             f"  {digest.margin['q10']:+.0f} / {digest.margin['q50']:+.0f}"
@@ -1777,6 +1966,11 @@ def persist(
         " VALUES (?, ?, ?, ?, ?)",
         [(run_id, w.sleeper_id, w.kind, w.detail, w.short) for w in warnings.values()],
     )
+    if digest.decision_state is not None:
+        conn.execute(
+            "INSERT INTO digest_decision_state VALUES (?,?)",
+            (run_id, json.dumps(asdict(digest.decision_state), allow_nan=False)),
+        )
     if digest.frozen:
         digest.frozen.save(conn, digest)
     persist_shadow(conn, run_id, digest)
@@ -1927,6 +2121,28 @@ def material_change(conn, report, now):
         tip = clock.aware_utc(c.expires_utc)
         old = prior.get((c.sleeper_id, c.day))
         if tip and tip > now and ((old == "LOCK") != c.lock):
+            return True
+    if report.decision_state:
+        row = conn.execute(
+            "SELECT payload FROM digest_decision_state WHERE run_id=?", (previous[0],)
+        ).fetchone()
+        prior_state = DecisionState.from_dict(json.loads(row[0])) if row else DecisionState([], {})
+
+        def visible(state):
+            return {
+                (s.sleeper_id, s.day, s.kind): (
+                    s.score,
+                    s.evidence.state,
+                    s.evidence.reason,
+                    s.expires_utc,
+                    (s.comparison or {}).get("action"),
+                )
+                for s in state.statuses
+                if s.kind in {"check", "final", "dnp"}
+                and (not clock.aware_utc(s.expires_utc) or clock.utc(s.expires_utc) > now)
+            }
+
+        if visible(prior_state) != visible(report.decision_state):
             return True
     risks = {
         (p, k): s

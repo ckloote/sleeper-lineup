@@ -36,12 +36,15 @@ from datetime import date
 
 from lockin import calendar, clock
 from lockin.core.policy import Game
-from lockin.projections import date_of
+from lockin.core.scoring import COMPONENT_ORDER, StatLine, score_line
+from lockin.decision_state import Evidence, eligibility, token
+from lockin.projections import FINAL_FIXTURE, date_of, day_index
 from lockin.store.db import now_iso
+from lockin.verify import scoring_settings
 
 LOCK, PASS, UNDO = "LOCK", "PASS", "UNDO"
 DECISIONS = (LOCK, PASS, UNDO)
-SOURCES = ("page", "cli")
+SOURCES = ("page", "cli", "reported")
 
 
 class NotACall(ValueError):
@@ -56,6 +59,7 @@ class Answer:
     """LOCK or PASS. A withdrawn answer is no answer and is not returned."""
     recorded_at: str
     run_id: str | None = None
+    entry_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -122,7 +126,7 @@ def answers(
     if not has_table(conn):
         return {}
     sql = (
-        "SELECT sleeper_id, game_day, decision, recorded_at, run_id FROM lock_ledger"
+        "SELECT sleeper_id, game_day, decision, recorded_at, run_id, entry_id FROM lock_ledger"
         " WHERE week = ? AND roster_id = ?"
     )
     args: list = [week, roster_id]
@@ -131,12 +135,12 @@ def answers(
         args.append(before)
     sql += " ORDER BY recorded_at, entry_id"
     out: dict[tuple[str, int], Answer] = {}
-    for sid, day, decision, at, run_id in conn.execute(sql, args):
+    for sid, day, decision, at, run_id, entry_id in conn.execute(sql, args):
         key = (sid, day)
         if decision == UNDO:
             out.pop(key, None)
         else:
-            out[key] = Answer(sid, day, decision, at, run_id)
+            out[key] = Answer(sid, day, decision, at, run_id, entry_id)
     return out
 
 
@@ -348,3 +352,182 @@ def open_call(
     if date.fromisoformat(today) > sunday:
         raise NotACall("that call's week is over")
     return int(row[0])
+
+
+@dataclass(frozen=True)
+class ReportableGame:
+    sleeper_id: str
+    name: str
+    day: int
+    opponent: str
+    score: float
+    evidence: Evidence
+    can_confirm: bool
+    receipt: str
+    conflicting_days: tuple[int, ...]
+    recorded: bool
+
+
+def current_week(conn, season, today):
+    opening = calendar.opening_night(conn, season) if season else None
+    if opening is None or today < opening.isoformat():
+        return None
+    return calendar.resolve_week(conn, season, today)
+
+
+def reportable_games(conn, season, roster, week, today, before):
+    """Resolve reportable fixtures from the roster's actual week and box scores."""
+    if week is None or week != current_week(conn, season, today):
+        return []
+    standing = answers(conn, week, roster)
+    rows = conn.execute(
+        f"""SELECT b.*, COALESCE(p.full_name,b.sleeper_id) AS player_name, p.team AS current_team
+        FROM box_scores b JOIN game_links g USING(sleeper_game_id)
+        LEFT JOIN players p USING(sleeper_id)
+        WHERE b.season=? AND b.fantasy_week=? AND b.game_date<=? AND b.played=1
+        AND {FINAL_FIXTURE} AND NOT COALESCE(g.is_exhibition,0) AND NOT COALESCE(b.is_team_row,0)
+        AND EXISTS (SELECT 1 FROM weekly_matchups m
+            WHERE m.week=b.fantasy_week AND m.roster_id=? AND m.sleeper_id=b.sleeper_id
+            AND m.is_starter=1 AND m.observed_at<?)
+        ORDER BY b.game_date DESC, player_name""",
+        (season, week, today, roster, before),
+    ).fetchall()
+    if not rows:
+        return []
+    scoring = scoring_settings(conn)
+    _, sunday = calendar.week_bounds(week, calendar.opening_night(conn, season))
+    options = []
+    for row in rows:
+        player, day = row["sleeper_id"], day_index(row["game_date"])
+        # Include subsequent games on the historical team and any actual
+        # subsequent appearance after a trade. The earliest next tip wins.
+        following = conn.execute(
+            """SELECT n.game_date,n.tipoff_utc,n.status FROM nba_schedule n
+            WHERE n.season=? AND n.game_date>? AND n.game_date<=?
+            AND (? IN(n.home_team,n.away_team)
+                OR (? IN(n.home_team,n.away_team) AND n.game_date>=?)
+                OR EXISTS (SELECT 1 FROM game_links g JOIN box_scores b USING(sleeper_game_id)
+                           WHERE g.nba_game_id=n.nba_game_id AND b.sleeper_id=?))
+            ORDER BY n.game_date,n.tipoff_utc LIMIT 1""",
+            (
+                season,
+                row["game_date"],
+                sunday.isoformat(),
+                row["team"],
+                row["current_team"],
+                today,
+                player,
+            ),
+        ).fetchone()
+        deadline = clock.aware_utc(following["tipoff_utc"]) if following else None
+        if following and deadline is None and following["game_date"] <= today:
+            continue  # Cannot place the supporting polls inside this window.
+        score = score_line(StatLine(**{k: row[k] or 0 for k in COMPONENT_ORDER}), scoring)
+        proof = eligibility(conn, week, roster, player, day, score, before, until=deadline)
+        baseline = eligibility(
+            conn, week, roster, player, day, score, before, until=deadline, use_confirmation=False
+        )
+        can_confirm = baseline.state == "ambiguous" and (
+            deadline > clock.utc(before) if deadline else not following
+        )
+        if proof.state not in ("eligible", "ambiguous") and not can_confirm:
+            continue
+        same = standing.get((player, day))
+        other = [
+            a
+            for (pid, d), a in standing.items()
+            if pid == player and d != day and a.decision == LOCK
+        ]
+        options.append(
+            ReportableGame(
+                player,
+                row["player_name"],
+                day,
+                row["opponent"] or "unknown opponent",
+                score,
+                proof,
+                can_confirm,
+                token(
+                    week,
+                    roster,
+                    row["sleeper_game_id"],
+                    score,
+                    deadline,
+                    proof,
+                    [a.entry_id for a in other],
+                ),
+                tuple(a.game_day for a in other),
+                bool(same and same.decision == LOCK),
+            )
+        )
+    return options
+
+
+def record_report(conn, season, roster, week, today, player, day, receipt, action, *, before):
+    """Validate and append an exact game report inside the caller's write transaction."""
+    if week != current_week(conn, season, today):
+        raise NotACall("That week's record is closed.")
+    standing = answers(conn, week, roster)
+    same = standing.get((player, day))
+    if action == UNDO:
+        if not same or same.run_id is not None or receipt != token(week, roster, same.entry_id):
+            raise NotACall("The record changed. Reload the advice page.")
+        return record(
+            conn,
+            week=week,
+            roster_id=roster,
+            sleeper_id=player,
+            game_day=day,
+            decision=UNDO,
+            source="reported",
+            recorded_at=before,
+        )
+
+    option = next(
+        (
+            g
+            for g in reportable_games(conn, season, roster, week, today, before)
+            if (g.sleeper_id, g.day) == (player, day)
+        ),
+        None,
+    )
+    if option is None:
+        raise NotACall("No supported completed game for this roster and date.")
+    if action in (LOCK, "CORRECT") and option.recorded:
+        return None
+    if receipt != option.receipt:
+        raise NotACall("Game evidence or the ledger changed. Reload the advice page.")
+    if action in ("STARTED", "BENCHED"):
+        if not option.can_confirm or option.recorded or option.conflicting_days:
+            raise NotACall("The start can no longer be confirmed here.")
+        conn.execute(
+            """INSERT INTO start_confirmations
+            (week,roster_id,sleeper_id,game_day,state,recorded_at) VALUES (?,?,?,?,?,?)""",
+            (week, roster, player, day, action, before),
+        )
+        return None
+    if option.evidence.state not in ("eligible", "ambiguous"):
+        raise NotACall("The game has no supporting starter evidence.")
+    if bool(option.conflicting_days) != (action == "CORRECT"):
+        raise NotACall("Explicitly correct the existing lock to record a different game.")
+    for old_day in option.conflicting_days:
+        record(
+            conn,
+            week=week,
+            roster_id=roster,
+            sleeper_id=player,
+            game_day=old_day,
+            decision=UNDO,
+            source="reported",
+            recorded_at=before,
+        )
+    return record(
+        conn,
+        week=week,
+        roster_id=roster,
+        sleeper_id=player,
+        game_day=day,
+        decision=LOCK,
+        source="reported",
+        recorded_at=before,
+    )

@@ -6,7 +6,7 @@ You choose your starters and make every lock yourself in Sleeper, then record it
 on the advice page. Lineup experiments are available for review separately.
 Every team change still happens manually in Sleeper.
 
-**Release: 0.4.0.** The strategy experiments are opt-in.
+**Release: 0.4.1.** The strategy experiments are opt-in.
 Version 1.0 is reserved for proven live
 operation. See [release notes](CHANGELOG.md) and the [version policy](docs/releases.md).
 

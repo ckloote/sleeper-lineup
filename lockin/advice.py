@@ -29,12 +29,14 @@ would invite reading a stale answer on purpose.
 from __future__ import annotations
 
 import html
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from lockin import clock
 from lockin import ledger as ledger_mod
+from lockin.decision_state import DecisionState, table_exists, token
 from lockin.projections import date_of, day_index
 from lockin.store import runs
 
@@ -64,6 +66,7 @@ class Item:
     close: bool = False
     points_delta: float | None = None
     score: float | None = None
+    entry_id: int | None = None
 
     def target(self) -> str:
         if self.close:
@@ -148,6 +151,7 @@ class Run:
     is exactly the morning a lock still needs recording."""
     p_win_pass_all: float | None = None
     outdated: bool = False
+    decision_state: DecisionState | None = None
     ledger_read_at: str | None = None
     """The moment this run's advice reflects the ledger as of."""
 
@@ -325,6 +329,17 @@ def latest_run(conn: sqlite3.Connection, roster_id: int) -> Run | None:
             (run_id,),
         )
     )
+    saved = _rows(conn, "SELECT payload FROM digest_decision_state WHERE run_id=?", (run_id,))
+    decision = DecisionState.from_dict(json.loads(saved[0]["payload"])) if saved else None
+    decision_cutoff = decision.read_at if decision and decision.read_at else known
+    start_changed = (
+        table_exists(conn, "start_confirmations")
+        and conn.execute(
+            "SELECT 1 FROM start_confirmations WHERE week=? AND roster_id=?"
+            " AND recorded_at>=? LIMIT 1",
+            (row["week"], roster_id, decision_cutoff),
+        ).fetchone()
+    )
     return Run(
         generated_at=row["generated_at"],
         roster_id=row["roster_id"],
@@ -333,14 +348,18 @@ def latest_run(conn: sqlite3.Connection, roster_id: int) -> Run | None:
         opponent_roster_id=row["opponent_roster_id"],
         p_win=row["p_win"],
         p_win_pass_all=get("p_win_pass_all"),
+        decision_state=decision,
         outdated=bool(
             not replayed
-            and ledger_on
-            and ledger_mod.has_table(conn)
-            and conn.execute(
-                "SELECT 1 FROM lock_ledger WHERE week=? AND roster_id=? AND recorded_at>=? LIMIT 1",
-                (row["week"], roster_id, known),
-            ).fetchone()
+            and (
+                start_changed
+                or ledger_mod.has_table(conn)
+                and conn.execute(
+                    "SELECT 1 FROM lock_ledger WHERE week=? AND roster_id=?"
+                    " AND recorded_at>=? LIMIT 1",
+                    (row["week"], roster_id, known),
+                ).fetchone()
+            )
         ),
         projected=row["projected"],
         opponent_projected=row["opponent_projected"],
@@ -480,6 +499,7 @@ def _recorded(conn: sqlite3.Connection, answers: dict) -> tuple[Item, ...]:
             run_id=a.run_id,
             answer=a.decision,
             answered_at=a.recorded_at,
+            entry_id=a.entry_id,
         )
         for a in sorted(answers.values(), key=lambda a: a.recorded_at, reverse=True)
     )
@@ -667,6 +687,79 @@ LEDGER_ROUTE = "/ledger"
 """Where the answer buttons post (`lockin.serve`)."""
 
 
+GAME_REPORT_ROUTE = "/game-report"
+
+
+def _report_form(week, pid, day, receipt, buttons, prompt=None):
+    fields = {"week": week, "sleeper_id": pid, "game_day": day, "receipt": receipt}
+    hidden = "".join(
+        f'<input type=hidden name={k} value="{html.escape(str(v), quote=True)}">'
+        for k, v in fields.items()
+    )
+    confirm = (
+        f"<label><input type=checkbox required name=confirm value=1> {html.escape(prompt)}</label> "
+        if prompt
+        else "<input type=hidden name=confirm value=1>"
+    )
+    return (
+        f'<form class=ans method=post action="{GAME_REPORT_ROUTE}">{hidden}{confirm}'
+        + "".join(f"<button name=decision value={act}>{label}</button> " for act, label in buttons)
+        + "</form>"
+    )
+
+
+def _game_forms(week, options, confirm_starts):
+    checks, reports = [], []
+    for g in options:
+        if g.recorded:
+            continue
+        label = f"{g.name} · {date_of(g.day)} vs {g.opponent} · {g.score:g} points"
+        fields = (week, g.sleeper_id, g.day, g.receipt)
+        if g.can_confirm and confirm_starts and not g.conflicting_days:
+            checks.append(
+                f"<li><strong>{html.escape(label)}</strong><p>{html.escape(g.evidence.reason)}</p>"
+                "<p>Was he starting before tip, did he stay in a starting slot, and is the "
+                "score still available? Moving between starting slots is allowed.</p>"
+                + _report_form(
+                    *fields, [("STARTED", "Started before tip"), ("BENCHED", "Was benched")]
+                )
+                + "</li>"
+            )
+        if g.evidence.state not in ("eligible", "ambiguous"):
+            continue
+        act, button = (
+            ("CORRECT", "Correct recorded lock")
+            if g.conflicting_days
+            else ("LOCK", "Recorded locked")
+        )
+        replaces = (
+            " Replace the local record for "
+            + ", ".join(date_of(d) for d in g.conflicting_days)
+            + "."
+            if g.conflicting_days
+            else ""
+        )
+        reports.append(
+            f"<li><details><summary>{html.escape(label)}</summary>"
+            + _report_form(
+                *fields, [(act, button)], f"I locked this exact game in Sleeper on time.{replaces}"
+            )
+            + "</details></li>"
+        )
+    return (
+        "<details><summary>Confirm a start in Sleeper</summary><ul>"
+        + "".join(checks)
+        + "</ul></details>"
+        if checks
+        else "",
+        "<details><summary>Record a lock already made in Sleeper</summary><ul>"
+        + "".join(reports)
+        + "</ul></details>"
+        if reports
+        else "",
+    )
+
+
 def _button(item: Item, decision: str, label: str) -> str:
     """One answer, as a form of its own: no JavaScript, any phone."""
     fields = {
@@ -730,6 +823,8 @@ def render(
     today: str | None = None,
     now: datetime | None = None,
     interactive: bool = False,
+    report_options=(),
+    confirm_starts: bool = False,
 ) -> str:
     """The page. ``interactive`` adds the answer buttons, for `lockin serve`
     only: a file written by `lockin advice` has nowhere to post them."""
@@ -768,19 +863,38 @@ def render(
     if run.note:
         parts.append(f"<p class=note>{html.escape(run.note)}</p>")
 
-    calls = run.calls
+    decisions = run.decision_state
+    locked_ids = {i.sleeper_id for i in run.recorded if i.answer == "LOCK"}
+    statuses = (
+        [s for s in decisions.statuses if s.sleeper_id not in locked_ids] if decisions else []
+    )
+    lock_forms = ""
+    if interactive:
+        check_forms, lock_forms = _game_forms(run.week, report_options, confirm_starts)
+    else:
+        check_forms = ""
+    calls = run.calls if not decisions else [i for i in run.calls if i.sleeper_id not in locked_ids]
+    current_advice = not (run.outdated or run.retrospective or run.age_days(today) != 0)
     if calls:
+
+        def call_label(item):
+            if not decisions or current_advice and item.deadline_status(now) == "open":
+                return item.action
+            return "CLOSED" if item.expired(now) else "REVIEW"
+
         rows = "".join(
             f"<tr{' class=expired' if i.deadline_status(now) != 'open' else ''}>"
             f'<td class=act><span class="tag {"lock" if i.action == "LOCK" else "pass"}">'
-            f"{i.action}</span></td>"
+            f"{call_label(i)}</span></td>"
             f"<td class=who>{html.escape(i.name)}"
             f"<div class=game>{date_of(i.for_day)} game"
             f"{'' if i.score is None else f' · {i.score:g} pts'}</div>{_deadline(i, now)}"
             f"{_said_lock(i, run.ledger, run.answered_since(i))}"
             + (
                 _controls(i, interactive, still_open=not run.answered_since(i))
-                if run.ledger and not run.retrospective
+                if run.ledger
+                and not run.retrospective
+                and (not decisions or run.age_days(today) == 0)
                 else ""
             )
             + "</td>"
@@ -795,7 +909,13 @@ def render(
         # reader to act when the correct action was to do nothing — passing *is*
         # inaction, and only a LOCK has a deadline. A LOCK whose deadline has
         # passed is no longer one to act on, so it does not count either.
-        locks = [i for i in calls if i.action == "LOCK" and i.deadline_status(now) == "open"]
+        locks = [
+            i
+            for i in calls
+            if i.action == "LOCK"
+            and i.deadline_status(now) == "open"
+            and (not decisions or current_advice)
+        ]
         # One answered since the run read the ledger is not one to ask about:
         # its row shows the answer and offers Undo.
         pending = [i for i in locks if not run.answered_since(i)]
@@ -830,6 +950,9 @@ def render(
                 "Each open LOCK below has an answer recorded since this digest ran;"
                 " tap Undo if one is wrong. The rest are worth riding."
             )
+        elif any(status.kind in {"check", "closed", "final", "dnp"} for status in statuses):
+            heading = "Current game decisions"
+            hint = "Review the checks and final scores below."
         elif any(i.deadline_status(now) == "unknown deadline" for i in calls):
             heading = "Nothing to lock now &mdash; advice unavailable"
             hint = "Unknown deadlines cannot verify a live lock window. Re-run ingest and digest."
@@ -867,18 +990,96 @@ def render(
             f"<table><tbody>{rows}</tbody></table>"
         )
 
+    for kinds, heading in (
+        ({"check", "closed"}, "Check in Sleeper"),
+        ({"final", "dnp"}, "Final scores"),
+        ({"pending"}, "Other starters"),
+    ):
+        entries = [s for s in statuses if s.kind in kinds]
+        if entries:
+            rows = "".join(
+                f"<li><strong>{html.escape(s.name)}</strong> · "
+                f"{html.escape(s.message(now, actionable=current_advice))}</li>"
+                for s in entries
+            )
+            parts.append(f"<h2>{heading}</h2><ul class=watch>{rows}</ul>")
+    parts.append(check_forms)
+    if (
+        run.recorded
+        and run.calls
+        and not calls
+        and not any(s.kind in {"check", "closed", "final", "dnp"} for s in statuses)
+    ):
+        parts.append("<p>Nothing left to lock &mdash; your answers are recorded</p>")
+    if run.recorded:
+        rows = []
+        for i in run.recorded:
+            answered_call = next(
+                (c for c in run.calls if (c.sleeper_id, c.for_day) == (i.sleeper_id, i.for_day)),
+                None,
+            )
+            repeat = (
+                _said_lock(answered_call, run.ledger, run.answered_since(answered_call))
+                if answered_call
+                else ""
+            )
+            score = next(
+                (
+                    g.score
+                    for g in report_options
+                    if (g.sleeper_id, g.day) == (i.sleeper_id, i.for_day)
+                ),
+                None,
+            )
+            if (
+                score is None
+                and decisions
+                and decisions.banked_games.get(i.sleeper_id) == i.for_day
+            ):
+                score = dict(run.banked).get(i.name)
+            status = f" · BANKED {score:g}" if i.answer == "LOCK" and score is not None else ""
+            controls = _controls(i, interactive)
+            if interactive and i.run_id is None:
+                controls += _report_form(
+                    run.week,
+                    i.sleeper_id,
+                    i.for_day,
+                    token(run.week, run.roster_id, i.entry_id),
+                    [("UNDO", "Undo")],
+                )
+            rows.append(
+                f"<tr><td class=who>{html.escape(i.name)}"
+                f"<div class=game>{date_of(i.for_day)} game{status}</div>{repeat}</td>"
+                f"<td class=num>{controls}</td></tr>"
+            )
+        parts.append(
+            "<h2>Recorded this week</h2><table><tbody>" + "".join(rows) + "</tbody></table>"
+        )
+    parts.append(lock_forms)
+    if interactive:
+        parts.append(
+            "<p class=hint>Recorded locked saves a lock you already made in Sleeper. "
+            "Undo corrects the local record only. Sleeper locks are irreversible. "
+            '<a href="https://support.sleeper.com/en/articles/6522833-lock-in-mode-details">'
+            "Sleeper Lock-In rules</a></p>"
+        )
+
     by_night: dict[int, list[Item]] = {}
     for item in run.rules:
-        by_night.setdefault(item.for_day, []).append(item)
+        if item.sleeper_id not in locked_ids and (not decisions or not run.outdated):
+            by_night.setdefault(item.for_day, []).append(item)
     # A replay's night is always past, so it is never "Tonight", and its rule is
     # what that morning would have said rather than something to do.
     hint = (
         "The rule that morning would have given. Chance: how likely he was to clear it."
         if run.retrospective
-        else "Lock him at this score or more. Chance: how likely he is to."
+        else "Use the score from the named upcoming game only. Assumes no intervening locks. "
+        "If you have a current LOCK for this player, this target applies if you leave it unlocked."
     )
     for day in sorted(by_night):
-        label = "Tonight" if date_of(day) == run.as_of and not run.retrospective else date_of(day)
+        label = date_of(day) + " upcoming game only"
+        if date_of(day) == run.as_of and not run.retrospective:
+            label = "Tonight · " + label
         rows = "".join(
             "<tr>"
             f"<td class=who>{html.escape(i.name)}</td>"
@@ -952,9 +1153,11 @@ def render(
             label += "<div>No simulated wins or ties. Elimination is unproven.</div>"
         if run.outdated:
             label = (
-                '<p class="banner stale">Forecast outdated. Ledger changed. Refresh the digest.</p>'
-                + label
+                '<p class="banner stale">Forecast outdated. The ledger or start evidence changed. '
+                "Refresh the digest.</p>" + label
             )
+        if decisions and decisions.forecast_assumption:
+            label += f"<p>{html.escape(decisions.forecast_assumption)}</p>"
         precision = 1 if run.p_win_pass_all is not None else 0
         state = (
             f"<div class=state>{label}"
@@ -963,17 +1166,6 @@ def render(
             f" v {run.opponent_roster_id}</div>"
             f"{projected}{margin}{banked}{unseen}</div>"
         )
-
-    if run.recorded:
-        rows = "".join(
-            "<tr>"
-            f"<td class=who>{html.escape(i.name)}"
-            f"<div class=game>{date_of(i.for_day)} game</div></td>"
-            f"<td class=num>{_controls(i, interactive)}</td>"
-            "</tr>"
-            for i in run.recorded
-        )
-        parts.append(f"<h2>Recorded this week</h2><table><tbody>{rows}</tbody></table>")
 
     prompt = ""
     if (found := modelling_prompt(run)) is not None:

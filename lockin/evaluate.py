@@ -408,6 +408,7 @@ def recorded(conn, season, roster, weeks, n, seed, root, counts):
                     freeze=False,
                     forward_nights=0,
                     seed=seed,
+                    engine_version=args["engine_version"],
                 )
                 if undecided.abstained:
                     counts["abstentions"] += 1
@@ -462,7 +463,16 @@ def recorded(conn, season, roster, weeks, n, seed, root, counts):
                         if (
                             last.day < day
                             and last.played
-                            and not digest.lock_eligible(memory, w, roster, p, last, market.stamp)
+                            and not (
+                                digest._legacy_lock_eligible(
+                                    memory, w, roster, p, last, market.stamp
+                                )
+                                if args["engine_version"] == "0.4.0"
+                                else digest.lock_eligible(
+                                    memory, w, roster, p, last, market.stamp
+                                ).state
+                                == "eligible"
+                            )
                         ):
                             valid = False
                             break

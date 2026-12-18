@@ -31,6 +31,7 @@ TABLES = (
     "weekly_matchups",
     "weekly_matchup_teams",
     "lock_ledger",
+    "start_confirmations",
     "ingest_runs",
     "ingest_stats_fetches",
     "ingest_log",
@@ -46,6 +47,8 @@ def checksum(data: bytes) -> str:
 def fingerprint(report) -> str:
     """Include every decision, warning, standing rule and forecast."""
     omitted = {"run_id", "frozen", "shadow", "shadow_error"}
+    if report.decision_state is None:
+        omitted.add("decision_state")
     body = {f.name: getattr(report, f.name) for f in fields(report) if f.name not in omitted}
     return checksum(json.dumps(body, default=asdict, sort_keys=True).encode())
 
@@ -136,6 +139,7 @@ def restore(conn: sqlite3.Connection, run_id: str):
                     raise ValueError("Damaged decision input " + key)
                 memory.executemany(sql, json.loads(data))
         args = info["args"]
+        args.setdefault("engine_version", info["version"])
         if args["now"]:
             args["now"] = datetime.fromisoformat(args["now"])
         info["params"]["minutes_buckets"] = tuple(info["params"]["minutes_buckets"])

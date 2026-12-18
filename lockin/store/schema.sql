@@ -633,7 +633,7 @@ CREATE TABLE IF NOT EXISTS lock_ledger (
     decision        TEXT NOT NULL CHECK (decision IN ('LOCK', 'PASS', 'UNDO')),
     recorded_at     TEXT NOT NULL,      -- UTC
     run_id          TEXT,               -- the digest whose call was answered
-    source          TEXT NOT NULL       -- 'page' or 'cli'
+    source          TEXT NOT NULL       -- 'page', 'cli' or 'reported'
 );
 CREATE INDEX IF NOT EXISTS lock_ledger_week ON lock_ledger (roster_id, week);
 
@@ -746,3 +746,20 @@ BEFORE DELETE ON decision_chunks
 BEGIN
     SELECT RAISE(ABORT, 'decision_chunks is append-only');
 END;
+
+CREATE TABLE IF NOT EXISTS start_confirmations (
+    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    week INTEGER NOT NULL,
+    roster_id INTEGER NOT NULL,
+    sleeper_id TEXT NOT NULL,
+    game_day INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('STARTED', 'BENCHED')),
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS start_confirmations_game
+ON start_confirmations (roster_id, week, sleeper_id, game_day, entry_id);
+
+CREATE TABLE IF NOT EXISTS digest_decision_state (
+    run_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
