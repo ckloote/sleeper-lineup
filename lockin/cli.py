@@ -1342,6 +1342,7 @@ def serve(host: str, port: int, roster: int | None, dashboard_db: Path | None, q
         port=port,
         quiet=quiet,
         season=cfg.season,
+        ledger=cfg.ledger,
     )
     click.echo(
         f"serving roster {roster_id} from {cfg.db_path} (writes lock answers and weekly results)"

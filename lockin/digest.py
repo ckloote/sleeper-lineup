@@ -1278,18 +1278,7 @@ def build(
                 if not ahead
                 else None
             )
-            if schedule_problem:
-                statuses.append(
-                    Status(
-                        sleeper_id,
-                        name,
-                        "check",
-                        game.day if game else None,
-                        game.score if game else None,
-                        Evidence("unresolved", schedule_problem),
-                    )
-                )
-            elif game and not ahead:
+            if game and not ahead:
                 proof = (
                     lock_eligible(conn, week, roster_id, sleeper_id, game, before)
                     if game.played
@@ -1301,6 +1290,20 @@ def build(
                     mine[sleeper_id] = [
                         replace(g, played=False, score=0.0) if g == game else g for g in games
                     ]
+            if schedule_problem:
+                statuses.append(
+                    Status(
+                        sleeper_id,
+                        name,
+                        "check",
+                        game.day if game else None,
+                        game.score if game else None,
+                        replace(proof, reason=f"{schedule_problem} {proof.reason}")
+                        if game and game.played and proof.state == "ineligible"
+                        else Evidence("unresolved", schedule_problem),
+                    )
+                )
+            elif game and not ahead:
                 statuses.append(
                     Status(
                         sleeper_id,

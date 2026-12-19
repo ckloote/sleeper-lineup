@@ -56,7 +56,7 @@ class Answer:
     sleeper_id: str
     game_day: int
     decision: str
-    """LOCK or PASS. A withdrawn answer is no answer and is not returned."""
+    """LOCK, PASS or UNDO. Public answers omit withdrawals."""
     recorded_at: str
     run_id: str | None = None
     entry_id: int | None = None
@@ -123,6 +123,17 @@ def answers(
     The newest row wins. An UNDO leaves no answer. Rows recorded at or after
     ``before`` are not read; None reads everything.
     """
+    return {
+        key: entry
+        for key, entry in _latest_entries(conn, week, roster_id, before=before).items()
+        if entry.decision != UNDO
+    }
+
+
+def _latest_entries(
+    conn: sqlite3.Connection, week: int, roster_id: int, *, before: str | None = None
+) -> dict[tuple[str, int], Answer]:
+    """Keep withdrawals so a stale report cannot silently undo an Undo."""
     if not has_table(conn):
         return {}
     sql = (
@@ -136,11 +147,7 @@ def answers(
     sql += " ORDER BY recorded_at, entry_id"
     out: dict[tuple[str, int], Answer] = {}
     for sid, day, decision, at, run_id, entry_id in conn.execute(sql, args):
-        key = (sid, day)
-        if decision == UNDO:
-            out.pop(key, None)
-        else:
-            out[key] = Answer(sid, day, decision, at, run_id, entry_id)
+        out[sid, day] = Answer(sid, day, decision, at, run_id, entry_id)
     return out
 
 
@@ -379,7 +386,7 @@ def reportable_games(conn, season, roster, week, today, before):
     """Resolve reportable fixtures from the roster's actual week and box scores."""
     if week is None or week != current_week(conn, season, today):
         return []
-    standing = answers(conn, week, roster)
+    latest = _latest_entries(conn, week, roster)
     rows = conn.execute(
         f"""SELECT b.*, COALESCE(p.full_name,b.sleeper_id) AS player_name, p.team AS current_team
         FROM box_scores b JOIN game_links g USING(sleeper_game_id)
@@ -432,11 +439,9 @@ def reportable_games(conn, season, roster, week, today, before):
         )
         if proof.state not in ("eligible", "ambiguous") and not can_confirm:
             continue
-        same = standing.get((player, day))
+        same = latest.get((player, day))
         other = [
-            a
-            for (pid, d), a in standing.items()
-            if pid == player and d != day and a.decision == LOCK
+            a for (pid, d), a in latest.items() if pid == player and d != day and a.decision == LOCK
         ]
         options.append(
             ReportableGame(
@@ -454,6 +459,7 @@ def reportable_games(conn, season, roster, week, today, before):
                     score,
                     deadline,
                     proof,
+                    same.entry_id if same else None,
                     [a.entry_id for a in other],
                 ),
                 tuple(a.game_day for a in other),

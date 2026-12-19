@@ -591,6 +591,19 @@ def test_ambiguous_start_confirmation_and_late_report(week):
             before=late,
         )
         assert not ledger.answers(conn, 2, 1)
+        with pytest.raises(ledger.NotACall, match="changed"):
+            ledger.record_report(
+                conn,
+                "2026",
+                1,
+                2,
+                THU.isoformat(),
+                week.a,
+                monday,
+                option.receipt,
+                "LOCK",
+                before=late,
+            )
 
 
 def test_starting_slot_swap_and_later_benching(week):
@@ -657,6 +670,18 @@ def test_last_game_shows_the_score_at_risk(week, case):
         digest_mod.persist(conn, report)
         page = advice.render(advice.latest_run(conn, 1), today=WED.isoformat())
         assert phrase in page
+    if case == "postponed":
+        with connect(week.cfg) as conn:
+            conn.execute(
+                """INSERT INTO start_confirmations
+                (week,roster_id,sleeper_id,game_day,state,recorded_at)
+                VALUES(2,1,?,?,'BENCHED','2026-10-28T12:59:00+00:00')""",
+                (pid, TUE.toordinal()),
+            )
+        revised = week.digest(ledger=True)
+        check = next(s for s in revised.decision_state.statuses if s.sleeper_id == pid)
+        assert "postponed" in check.message() and "benched" in check.message()
+        assert revised.my_total == pytest.approx(report.my_total - status.score)
 
 
 def test_report_correction_replaces_only_the_selected_game(week):
@@ -685,6 +710,30 @@ def test_report_correction_replaces_only_the_selected_game(week):
             )
 
         first, second = option(MON), option(THU)
+        ledger.record(
+            conn,
+            week=2,
+            roster_id=1,
+            sleeper_id=week.a,
+            game_day=first.day,
+            decision=ledger.PASS,
+            source="cli",
+            recorded_at=now,
+        )
+        with pytest.raises(ledger.NotACall, match="changed"):
+            ledger.record_report(
+                conn,
+                "2026",
+                1,
+                2,
+                FRI.isoformat(),
+                week.a,
+                first.day,
+                first.receipt,
+                "LOCK",
+                before=now,
+            )
+        first = option(MON)
         ledger.record_report(
             conn,
             "2026",
@@ -751,3 +800,95 @@ def test_report_correction_replaces_only_the_selected_game(week):
         )
         assert state.banked == {week.a: first.score} and not state.problems
         assert [(k[1], v.decision) for k, v in state.answers.items()] == [(first.day, "LOCK")]
+
+
+def test_restoring_a_starter_does_not_restore_live_advice(week):
+    from lockin import serve
+
+    report = week.digest(ledger=True)
+    src = serve.Sources(week.cfg.db_path, week.cfg.db_path, 1, "2026", WED.isoformat)
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, report, now=datetime(2026, 10, 28, 13, tzinfo=UTC))
+        for hour in (14, 15):
+            for status in report.decision_state.statuses:
+                starting = hour == 15 or status.sleeper_id != week.a
+                decision_poll(
+                    conn,
+                    status.sleeper_id,
+                    f"2026-10-28T{hour}:00:00+00:00",
+                    starter=starting,
+                    slot="UTIL" if starting else "BN",
+                    score=0,
+                )
+        conn.execute(
+            "UPDATE weekly_matchup_teams SET poll_complete=0 WHERE observed_at=?",
+            ("2026-10-28T14:00:00+00:00",),
+        )
+    assert "Forecast outdated" not in serve._advice_page(src)
+    with connect(week.cfg) as conn:
+        conn.execute(
+            "UPDATE weekly_matchup_teams SET poll_complete=1 WHERE observed_at=?",
+            ("2026-10-28T14:00:00+00:00",),
+        )
+    assert "Forecast outdated" in serve._advice_page(src)
+
+
+@pytest.mark.parametrize("digest_ledger,server_ledger", [(False, True), (True, False)])
+def test_lock_reporting_requires_ledger_in_digest_and_server(
+    week, monkeypatch, digest_ledger, server_ledger
+):
+    from urllib.parse import urlencode
+
+    from lockin import ledger, serve
+
+    morning = datetime(2026, 10, 28, 13, tzinfo=UTC)
+    monkeypatch.setattr(serve, "now_iso", morning.isoformat)
+    src = serve.Sources(week.cfg.db_path, week.cfg.db_path, 1, "2026", WED.isoformat, server_ledger)
+    with connect(week.cfg) as conn:
+        decision_poll(conn, week.a, "2026-10-26T16:00:00+00:00", starter=False, slot="BN", score=0)
+    report = week.digest(ledger=digest_ledger)
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, report, now=morning)
+        games = ledger.reportable_games(conn, "2026", 1, 2, WED.isoformat(), morning.isoformat())
+        game = next(g for g in games if g.sleeper_id == week.a)
+    page = serve._advice_page(src)
+    assert "Started before tip" in page
+    assert "Recorded locked" not in page and 'action="/ledger"' not in page
+    fields = dict(
+        week=2,
+        sleeper_id=week.a,
+        game_day=game.day,
+        receipt=game.receipt,
+        decision="LOCK",
+        confirm=1,
+    )
+    with pytest.raises(serve.Refused, match="ledger digest"):
+        serve.record_game_report(src, urlencode(fields).encode())
+    with connect(week.cfg) as conn:
+        assert not ledger.answers(conn, 2, 1)
+
+
+def test_stale_open_call_does_not_announce_expiration(week):
+    from lockin import ledger
+
+    now = datetime(2026, 10, 28, 13, tzinfo=UTC)
+    report = week.digest(ledger=True)
+    report.calls = [replace(c, lock=True) for c in report.calls[:2]]
+    assert len(report.calls) == 2
+    first = report.calls[0]
+    with connect(week.cfg) as conn:
+        digest_mod.persist(conn, report, now=now)
+        ledger.record(
+            conn,
+            week=2,
+            roster_id=1,
+            sleeper_id=first.sleeper_id,
+            game_day=first.day,
+            decision="LOCK",
+            source="cli",
+            recorded_at=(now + timedelta(minutes=1)).isoformat(),
+        )
+        run = advice.latest_run(conn, 1)
+    page = advice.render(run, today=WED.isoformat(), now=now + timedelta(minutes=2))
+    assert "Review open decisions" in page and "REVIEW" in page
+    assert "windows have closed" not in page and "Lock now" not in page

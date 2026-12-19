@@ -825,6 +825,7 @@ def render(
     interactive: bool = False,
     report_options=(),
     confirm_starts: bool = False,
+    ledger_enabled: bool = True,
 ) -> str:
     """The page. ``interactive`` adds the answer buttons, for `lockin serve`
     only: a file written by `lockin advice` has nowhere to post them."""
@@ -871,6 +872,9 @@ def render(
     lock_forms = ""
     if interactive:
         check_forms, lock_forms = _game_forms(run.week, report_options, confirm_starts)
+        interactive = ledger_enabled and run.ledger
+        if not interactive:
+            lock_forms = ""
     else:
         check_forms = ""
     calls = run.calls if not decisions else [i for i in run.calls if i.sleeper_id not in locked_ids]
@@ -909,13 +913,7 @@ def render(
         # reader to act when the correct action was to do nothing — passing *is*
         # inaction, and only a LOCK has a deadline. A LOCK whose deadline has
         # passed is no longer one to act on, so it does not count either.
-        locks = [
-            i
-            for i in calls
-            if i.action == "LOCK"
-            and i.deadline_status(now) == "open"
-            and (not decisions or current_advice)
-        ]
+        locks = [i for i in calls if i.action == "LOCK" and i.deadline_status(now) == "open"]
         # One answered since the run read the ledger is not one to ask about:
         # its row shows the answer and offers Undo.
         pending = [i for i in locks if not run.answered_since(i)]
@@ -925,6 +923,13 @@ def render(
                 "These calls reconstruct a past morning;"
                 " their deadlines do not verify a live window."
             )
+        elif (
+            decisions
+            and not current_advice
+            and any(i.deadline_status(now) == "open" for i in calls)
+        ):
+            heading = "Review open decisions &mdash; advice is outdated"
+            hint = "Refresh the digest and check Sleeper before each player's next tip."
         elif pending and all(i.said_lock_on for i in pending):
             heading = "Lock now &mdash; unless you already did"
             hint = (
