@@ -92,6 +92,7 @@ class Sources:
     """Whose calendar says when a week is over. Without it no answer is taken."""
     today: Callable[[], str] = clock.today_iso
     """Today's date in the schedule's timezone; a test pins it."""
+    ledger: bool = True
 
 
 def _advice_page(src: Sources) -> str:
@@ -108,25 +109,24 @@ def _advice_page(src: Sources) -> str:
         )
         if live_page and report.decision_state and not report.outdated:
             state = report.decision_state
-            after = conn.execute(
-                """SELECT MAX(observed_at) FROM weekly_matchup_teams
-                WHERE week=? AND roster_id=? AND poll_complete=1 AND observed_at>=?""",
-                (week, src.roster_id, state.read_at),
-            ).fetchone()[0]
-            if after:
-                starters = {
-                    p
-                    for (p,) in conn.execute(
-                        """SELECT sleeper_id FROM weekly_matchups
-                        WHERE week=? AND roster_id=? AND observed_at=? AND is_starter=1""",
-                        (week, src.roster_id, after),
-                    )
-                }
-                if any(status.sleeper_id not in starters for status in state.statuses):
+            # Returning to a starting slot cannot restore a forfeited score.
+            for status in state.statuses:
+                if conn.execute(
+                    """SELECT 1 FROM weekly_matchup_teams t
+                    WHERE t.week=? AND t.roster_id=? AND t.poll_complete=1 AND t.observed_at>=?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM weekly_matchups m
+                        WHERE m.week=t.week AND m.roster_id=t.roster_id
+                        AND m.observed_at=t.observed_at AND m.sleeper_id=? AND m.is_starter=1
+                    ) LIMIT 1""",
+                    (week, src.roster_id, state.read_at, status.sleeper_id),
+                ).fetchone():
                     report = replace(report, outdated=True)
+                    break
         page = advice_mod.render(
             report,
             interactive=live_page,
+            ledger_enabled=src.ledger,
             today=today,
             report_options=options,
             confirm_starts=table_exists(conn, "start_confirmations"),
@@ -278,6 +278,16 @@ def record_game_report(src: Sources, body: bytes) -> None:
             raise Refused(503, "run lockin digest once to apply the schema")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if action in ("LOCK", "CORRECT", "UNDO"):
+                run = advice_mod.latest_run(conn, src.roster_id)
+                if (
+                    not src.ledger
+                    or not run
+                    or run.retrospective
+                    or run.week != week
+                    or not run.ledger
+                ):
+                    raise Refused(409, "Lock reporting requires a current ledger digest.")
             ledger_mod.record_report(
                 conn,
                 src.season,
@@ -298,6 +308,8 @@ def record_game_report(src: Sources, body: bytes) -> None:
 
 def record_answer(src: Sources, answer: dict[str, str]) -> None:
     """Append one answer, if the database says it answers an open call."""
+    if not src.ledger:
+        raise Refused(409, "Lock reporting is disabled.")
     conn = connect(src.advice_db, create=False)
     try:
         if not ledger_mod.has_table(conn):
@@ -464,6 +476,7 @@ def build_server(
     quiet: bool = False,
     season: str | None = None,
     today: Callable[[], str] | None = None,
+    ledger: bool = True,
 ) -> ThreadingHTTPServer:
     """A server bound and ready, not yet running.
 
@@ -479,6 +492,7 @@ def build_server(
         roster_id=roster_id,
         season=season,
         today=today or clock.today_iso,
+        ledger=ledger,
     )
     bound = type("BoundHandler", (Handler,), {"sources": sources, "quiet": quiet})
     return ThreadingHTTPServer((host, port), bound)
