@@ -1,17 +1,23 @@
 # Sleeper Lock-In Engine — Phased Implementation Plan
 
-## Implementation record · 2026-12-15
+## Implementation record · 2026-12-20
 
-**Current milestone B · Phase 3 live validation.** The Pi is running
-`v0.4.0` (`0053d4b`). The service restart, schema migration, ledger preservation
-and both served pages were verified on December 15. The first scheduled
-frozen digest is due December 16. Follow the
-[validation checklist and progress log](phase-3-validation.md) and record the
-[Phase 4 decision](phase-3-validation.md#phase-4-handoff) there.
+**Current milestone B · Phase 3 live validation.** The Pi moved from
+0.4.0 to 0.4.1 (`0000f30`) on December 18. The service, both served pages,
+ledger preservation and scheduled weekend digests were verified. All five
+scheduled frozen mornings from December 16–20 and the extra Friday run
+replayed successfully. Week 9 remains a rehearsal because December 14–15
+ran on 0.3.1 without frozen inputs.
 
-**December 18 follow-up.** The [0.4.1 draft](0.4.1-plan.md) covers ambiguous
-starts, final-game guidance, recording locks without an issued call and
-separating future thresholds from current decisions. Production remains on 0.4.0.
+**Stabilization and schedule.** [Week 9 reconciliation](phase-3-validation.md#week-9-reconciliation)
+completed December 20. Investigate [missing late reports](0.4.1-plan.md#late-reporting).
+Review week 9 on December 21 once scored. Keep normal capture running
+December 21–27 and check the new start, final-game and ledger controls daily.
+Review week 10 and [Phase 4 readiness](phase-3-validation.md#phase-4-handoff)
+on December 28. Continue [weekly reviews](phase-3-validation.md#weekly-reviews)
+on January 4, 11 and 18. Four qualifying weeks are possible by January 18
+only for evidence collected from week 10 onward. A later experiment starts
+its own count. Leave the production policy and cron unchanged.
 
 This roadmap follows the [original implementation record](implementation-plan.md).
 Release 0.4.0 combines the first two phases with early research
@@ -31,6 +37,13 @@ Publication, deployment, supervised activation and promotion are separate decisi
 | 9 | Opt-in research preview and separate experiment records. Production messages continue to carry the regular lock policy. | Integrated notifications, supervised activation and 1.0 await validation. |
 
 ### Evidence and decisions
+
+The tables below retain the December 15 benchmarks. On December 20, seeds
+20260815 and 20260816 covered 70 fixed roster-weeks on the updated 2026 data.
+The first seed gave rollout 35.5 and joint 36 win credits. Both software
+versions agreed on that snapshot. Running 0.4.1 on the December 15 backup
+reproduced the original 35.5 and 37. Record the input snapshot with future
+comparisons. Weeks 2–8 still have no frozen mornings or confirmed results.
 
 Review reconstructions use the original morning roster cutoff, bank and seed,
 with revised game history. A win earns one unit and a tie earns half a unit.
@@ -69,8 +82,8 @@ have disputed paired totals. Across the league, 28 of 35 matchups in weeks
 2–8 showed a post-final winner reversal. Selecting the last poll as ground
 truth and filling missing decision inputs from a future box score were rejected.
 
-**Replay and operations.** SQLite backups passed integrity checks before and
-after migration. Original-column checksums matched on both seasons, including
+**December 15 replay and operations.** SQLite backups passed integrity checks
+before and after migration. Original-column checksums matched on both seasons, including
 13,156 current-season player polls and all nine ledger entries. A December 15
 trial on a Pi 5 took 0.92 s to generate and persist a digest and 7.00 s in
 total including replay and the 2,000-path strategy experiment. Peak RSS was
@@ -339,6 +352,15 @@ Retain the existing model if challengers fail to demonstrate an advantage.
 
 #### Phase 7B — Reversible daily rotation
 
+- Use the December 20 case as a regression test. With five locked slots
+  and one open center slot, compare locking the prior score, keeping the
+  current starter and starting each eligible replacement on the same
+  simulated opponent outcomes. Include starters who also play today.
+- Show the earliest deadline for each move and the lineup behind each
+  forecast. Count a different starter as a lineup disagreement even when
+  both lock decisions are PASS. The current bench comparison records this
+  difference, but the log summary suppresses it and the rotation search
+  skips a starter with a game today.
 - Generate legal one-night swaps involving unlocked players.
 - Allow players to return after being benched.
 - Evaluate opportunities to start players while regular starters are idle.
