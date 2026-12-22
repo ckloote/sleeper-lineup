@@ -1,9 +1,11 @@
 # Phase 3 validation and Phase 4 handoff
 
-**Next check · Sunday, December 20, 2026, before 6 PM Eastern.** Choose
-the starting center in Sleeper. Both replacement options tip an hour
-before the current starter. The refreshed advice includes all five
-[reconciled locks](#week-9-reconciliation) and assumes the current lineup.
+**Next check · each morning at 9:15 AM through Sunday, December 27, 2026.**
+Run the [week 10 daily checks](#week-10-daily-checks). Once the page offers
+week 9, finish its
+[review](#monday-december-21--915-am-and-after-week-9-is-scored). Before
+Sunday closes, confirm the weeks 2–8 historical results from Sleeper and
+rerun the recorded comparison. The week 10 review follows on December 28.
 
 [Overall roadmap](implementation-plan-v2.md) · [Schedule](#schedule) ·
 [Progress log](#progress-log) ·
