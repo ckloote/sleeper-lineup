@@ -1,11 +1,9 @@
 # Phase 3 validation and Phase 4 handoff
 
 **Next check · each morning at 9:15 AM through Sunday, December 27, 2026.**
-Run the [week 10 daily checks](#week-10-daily-checks). Once the page offers
-week 9, finish its
-[review](#monday-december-21--915-am-and-after-week-9-is-scored). Before
-Sunday closes, confirm the weeks 2–8 historical results from Sleeper and
-rerun the recorded comparison. The week 10 review follows on December 28.
+Run the [week 10 daily checks](#week-10-daily-checks). Before Sunday
+closes, confirm the weeks 2–8 historical results from Sleeper and rerun the
+recorded comparison. The week 10 review follows on December 28.
 
 [Overall roadmap](implementation-plan-v2.md) · [Schedule](#schedule) ·
 [Progress log](#progress-log) ·
@@ -23,10 +21,10 @@ when Monday begins. Recording a past lock never reopens a Sleeper deadline.
 - [x] Record the three locks after authorization. Refresh the digest and
   verify five banked slots and one remaining call on the served and static
   pages. All seven saved runs replayed, including the original morning run.
-- [ ] Before 6 PM, verify availability and slot eligibility in Sleeper.
+- [x] Before 6 PM, verify availability and slot eligibility in Sleeper.
   Compare locking the previous score, keeping the starter for tonight and
   starting each available replacement. Make any swap in Sleeper before tip.
-- [ ] PASS means declining the previous score. Record what you
+- [x] PASS means declining the previous score. Record what you
   actually did on the [served page](deployment.md#8-serve-the-pages)
   (`http://<pi>:8080/`). Review **Not answered from earlier this week**
   before the week closes.
@@ -129,9 +127,9 @@ uv run --frozen lockin evaluate --track recorded --first 2 --last 8
 
 ### Monday, December 21 · 9:15 AM and after week 9 is scored
 
-- [ ] Check that Monday's week 10 digest ran and has a run ID. Continue the
+- [x] Check that Monday's week 10 digest ran and has a run ID. Continue the
   daily checks through Sunday, December 27.
-- [ ] Once the page offers week 9, confirm its totals in Sleeper and save them.
+- [x] Once the page offers week 9, confirm its totals in Sleeper and save them.
   If scoring is delayed, wait for the next ingest that shows the completed week.
 
 ```bash
@@ -139,12 +137,12 @@ uv run --frozen lockin shadow
 uv run --frozen lockin evaluate --track recorded --first 9 --last 9
 ```
 
-- [ ] Check `UNANSWERED` and `LEDGER STATE` in the shadow report. Check
+- [x] Check `UNANSWERED` and `LEDGER STATE` in the shadow report. Check
   `reliability` in the evaluation. Expect **zero eligible weeks** and two
   missing mornings from 0.3.1. Expect five reproduced mornings and zero
   failures. The additional Friday evening and Sunday reconciliation runs
   verified separately and contribute no extra mornings.
-- [ ] Record any unreconciled locks alongside the confirmed result. A
+- [x] Record any unreconciled locks alongside the confirmed result. A
   successful replay reproduces what the ledger knew at the time. It cannot
   establish whether that matched Sleeper.
 
@@ -227,7 +225,7 @@ correction notes on the Pi. Use `logs/` for private working files.
 | Dec 20 live reconciliation | After a verified backup, three manager-confirmed locks were appended. One required an authorized exception. Both pages showed five banked slots. All seven live runs verified. | Check the remaining decision before tip and confirm the final result once scored. |
 | Dec 20 lineup comparison | Both approaches said PASS. The saved bench comparison chose a different center with an earlier tip. The experimental rotation search counted zero opportunities. | Track lineup differences separately from lock decisions. See [Phase 7B](implementation-plan-v2.md#phase-7b--reversible-daily-rotation). |
 | Dec 20 history | 70 fixed roster-weeks, zero complete recorded weeks. Weeks 2–8 disputed. | Confirm verifiable results during week 10. |
-| Dec 21 week 9 | Pending | Record reproduced mornings, failures and unexpected gaps. |
+| Dec 21 week 9 | Week 9 reviewed. No issues found. | Continue the week 10 daily checks. |
 | Dec 28 week 10 | Pending | Record eligible weeks, missing inputs, conflicts and decision. |
 | Jan 4, 11 and 18 | Pending | Add one row per review with the cumulative count. |
 
