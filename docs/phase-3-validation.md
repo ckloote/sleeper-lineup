@@ -226,6 +226,7 @@ correction notes on the Pi. Use `logs/` for private working files.
 | Dec 20 lineup comparison | Both approaches said PASS. The saved bench comparison chose a different center with an earlier tip. The experimental rotation search counted zero opportunities. | Track lineup differences separately from lock decisions. See [Phase 7B](implementation-plan-v2.md#phase-7b--reversible-daily-rotation). |
 | Dec 20 history | 70 fixed roster-weeks, zero complete recorded weeks. Weeks 2–8 disputed. | Confirm verifiable results during week 10. |
 | Dec 21 week 9 | Week 9 reviewed. No issues found. | Continue the week 10 daily checks. |
+| Dec 23 week 10 daily | Daily check done. No issues found. | Continue the daily checks through Dec 27. |
 | Dec 28 week 10 | Pending | Record eligible weeks, missing inputs, conflicts and decision. |
 | Jan 4, 11 and 18 | Pending | Add one row per review with the cumulative count. |
 
